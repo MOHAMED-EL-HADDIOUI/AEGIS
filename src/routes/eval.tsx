@@ -11,7 +11,9 @@ function EvalPage() {
   const [running, setRunning] = useState(false);
 
   const load = useCallback(() => {
-    getLatestEval().then(setState).catch(() => undefined);
+    getLatestEval()
+      .then(setState)
+      .catch(() => undefined);
   }, []);
 
   useEffect(load, [load]);
@@ -47,8 +49,8 @@ function EvalPage() {
               Detection eval
             </h1>
             <p className="mt-2 max-w-xl text-[15px] text-fg-muted">
-              Every gold case — planted fraud plus clean controls — is replayed through
-              the real pipeline and scored against hidden ground truth.
+              Every gold case — planted fraud plus clean controls — is replayed through the real
+              pipeline and scored against hidden ground truth.
             </p>
           </div>
           <button
@@ -71,18 +73,36 @@ function EvalPage() {
             <FlaskConical className="size-8 text-fg-subtle" strokeWidth={1.25} />
             <p className="text-sm font-medium">No eval report yet</p>
             <p className="max-w-sm text-xs text-fg-subtle">
-              Run the full bench to replay every gold case through the agent swarm and
-              produce precision / recall / F1 per agent.
+              Run the full bench to replay every gold case through the agent swarm and produce
+              precision / recall / F1 per agent.
             </p>
           </div>
         ) : (
           <>
             <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-5">
-              <Tile label="Pass rate" value={`${Math.round(report.passRate * 100)}%`} sub={`${report.casesPassed}/${report.casesRun} cases`} accent />
+              <Tile
+                label="Pass rate"
+                value={`${Math.round(report.passRate * 100)}%`}
+                sub={`${report.casesPassed}/${report.casesRun} cases`}
+                accent
+              />
               <Tile label="Precision" value={report.precision.toFixed(2)} />
               <Tile label="Recall" value={report.recall.toFixed(2)} />
               <Tile label="F1" value={report.f1.toFixed(2)} accent />
-              <Tile label="Corpus" value={`v${report.corpusVersion}`} sub={new Date(report.createdMs).toLocaleString()} />
+              <Tile
+                label="Corpus"
+                value={`v${report.corpusVersion}`}
+                sub={new Date(report.createdMs).toLocaleString()}
+              />
+              <Tile
+                label="Judge invention"
+                value={
+                  report.inventionRate == null ? "—" : `${(report.inventionRate * 100).toFixed(1)}%`
+                }
+                sub={
+                  report.inventionRate == null ? "no LLM judge ran" : "unresolvable judge citations"
+                }
+              />
             </div>
 
             <section className="mt-8 overflow-hidden rounded-lg border border-border">
@@ -122,7 +142,9 @@ function EvalPage() {
                 <div
                   key={c.caseId}
                   className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border px-4 py-3 ${
-                    c.passed ? "border-[#7A9E9F]/25 bg-[#7A9E9F]/6" : "border-[#E05D5D]/30 bg-[#E05D5D]/6"
+                    c.passed
+                      ? "border-[#7A9E9F]/25 bg-[#7A9E9F]/6"
+                      : "border-[#E05D5D]/30 bg-[#E05D5D]/6"
                   }`}
                 >
                   {c.passed ? (
@@ -157,7 +179,17 @@ function EvalPage() {
   );
 }
 
-function Tile({ label, value, sub, accent }: { label: string; value: string; sub?: string; accent?: boolean }) {
+function Tile({
+  label,
+  value,
+  sub,
+  accent,
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  accent?: boolean;
+}) {
   return (
     <div className="rounded-lg border border-border bg-bg-elevated p-4">
       <p className="text-[11px] uppercase tracking-[0.14em] text-fg-subtle">{label}</p>

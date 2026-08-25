@@ -1,16 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import {
-  Activity, AlertTriangle, CheckCircle2, Download, FlaskConical,
-  Loader2, Radar, RefreshCw, Search, ShieldCheck, XCircle,
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FlaskConical,
+  Loader2,
+  Radar,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  XCircle,
 } from "lucide-react";
 import { SiteHeader } from "@/components/site-header";
 import type { TraceEvent } from "@/aegis/types";
 import {
-  corpusStats, getEvidenceGraph, getInvestigation, launchInvestigation,
-  listInvestigations, searchCorpus, seedDatabase,
-  type CorpusStats, type GraphPayload, type RecentInvestigation,
-  type SearchHit, type WirePayload,
+  corpusStats,
+  getEvidenceGraph,
+  getInvestigation,
+  launchInvestigation,
+  listInvestigations,
+  searchCorpus,
+  seedDatabase,
+  type CorpusStats,
+  type GraphPayload,
+  type RecentInvestigation,
+  type SearchHit,
+  type WirePayload,
 } from "@/lib/aegis-server";
 
 export const Route = createFileRoute("/cockpit")({ component: Cockpit });
@@ -52,8 +69,12 @@ function Cockpit() {
 
   useEffect(() => {
     let alive = true;
-    corpusStats().then((s) => alive && setStats(s)).catch(() => undefined);
-    return () => { alive = false; };
+    corpusStats()
+      .then((s) => alive && setStats(s))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
   }, []);
 
   async function handleSeed(force: boolean) {
@@ -83,8 +104,8 @@ function Cockpit() {
               Integrity Cockpit
             </h1>
             <p className="mt-2 max-w-xl text-[15px] text-fg-muted">
-              Point the eight-agent swarm at any paper, model or dataset in the demo
-              corpus and watch the investigation replay in real time.
+              Point the eight-agent swarm at any paper, model or dataset in the demo corpus and
+              watch the investigation replay in real time.
             </p>
           </div>
           <div className="flex items-center gap-4 text-right">
@@ -101,6 +122,13 @@ function Cockpit() {
                   <span className="font-mono text-fg-muted">{stats.papers}</span> papers ·{" "}
                   <span className="font-mono text-fg-muted">{stats.retracted}</span> retracted ·{" "}
                   <span className="font-mono text-fg-muted">{stats.edges}</span> edges
+                  {stats.livePapers > 0 ? (
+                    <>
+                      {" "}
+                      · <span className="font-mono text-fg-muted">{stats.livePapers}</span> live
+                      (OpenAlex)
+                    </>
+                  ) : null}
                 </p>
                 <button
                   type="button"
@@ -171,7 +199,11 @@ function SeedGate({
         disabled={seeding}
         className="mt-6 inline-flex h-11 items-center gap-2 rounded-md bg-fg px-5 text-sm font-medium text-bg disabled:opacity-60"
       >
-        {seeding ? <Loader2 className="size-4 animate-spin" /> : <Radar className="size-4" strokeWidth={1.75} />}
+        {seeding ? (
+          <Loader2 className="size-4 animate-spin" />
+        ) : (
+          <Radar className="size-4" strokeWidth={1.75} />
+        )}
         {seeding ? "Seeding…" : "Seed corpus"}
       </button>
     </div>
@@ -188,13 +220,17 @@ function Console({ seeded }: { seeded: boolean }) {
   const pollRef = useRef<number | null>(null);
 
   const refreshRecent = useCallback(() => {
-    listInvestigations().then((r) => setRecent(r.recent)).catch(() => undefined);
+    listInvestigations()
+      .then((r) => setRecent(r.recent))
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
     if (!seeded) return;
     refreshRecent();
-    searchCorpus({ data: "" }).then((r) => setHits(r.hits)).catch(() => undefined);
+    searchCorpus({ data: "" })
+      .then((r) => setHits(r.hits))
+      .catch(() => undefined);
   }, [seeded, refreshRecent]);
 
   // Debounced hybrid search.
@@ -342,9 +378,7 @@ function Console({ seeded }: { seeded: boolean }) {
                       {h.label}
                     </span>
                   </span>
-                  <span className="mt-0.5 block truncate pl-7 text-xs text-fg-subtle">
-                    {h.sub}
-                  </span>
+                  <span className="mt-0.5 block truncate pl-7 text-xs text-fg-subtle">{h.sub}</span>
                 </button>
               </li>
             ))}
@@ -355,9 +389,7 @@ function Console({ seeded }: { seeded: boolean }) {
         </div>
 
         <div className="rounded-lg border border-border bg-bg-elevated p-4">
-          <p className="text-xs uppercase tracking-[0.14em] text-fg-subtle">
-            Recent dossiers
-          </p>
+          <p className="text-xs uppercase tracking-[0.14em] text-fg-subtle">Recent dossiers</p>
           <ul className="mt-2 space-y-1">
             {recent.map((r) => (
               <li key={r.id}>
@@ -399,7 +431,11 @@ function Console({ seeded }: { seeded: boolean }) {
                   <h2 className="mt-1 truncate text-lg font-semibold">{payload.targetLabel}</h2>
                   <p className="mt-2 max-w-xl text-sm text-fg-muted">{payload.summary}</p>
                 </div>
-                <ScoreGauge score={payload.score} verdict={payload.verdict} running={payload.status === "running"} />
+                <ScoreGauge
+                  score={payload.score}
+                  verdict={payload.verdict}
+                  running={payload.status === "running"}
+                />
               </div>
               {payload.status === "complete" ? (
                 <button
@@ -444,10 +480,7 @@ function TypeChip({ type }: { type: string }) {
 }
 
 function VerdictDot({ verdict, status }: { verdict: string; status: string }) {
-  const color =
-    status !== "complete"
-      ? "#8B93A1"
-      : BAND_COLOR[verdict] ?? "#8B93A1";
+  const color = status !== "complete" ? "#8B93A1" : (BAND_COLOR[verdict] ?? "#8B93A1");
   return <span className="size-2 shrink-0 rounded-full" style={{ background: color }} />;
 }
 
@@ -457,14 +490,22 @@ function EmptyState() {
       <Radar className="size-9 text-fg-subtle" strokeWidth={1.25} />
       <p className="mt-4 text-sm font-medium">No investigation selected</p>
       <p className="mt-1 max-w-xs text-xs text-fg-subtle">
-        Pick a target on the left — the swarm fans out through ingest, forensics,
-        provenance, contamination, then red/blue review and the judge's score.
+        Pick a target on the left — the swarm fans out through ingest, forensics, provenance,
+        contamination, then red/blue review and the judge's score.
       </p>
     </div>
   );
 }
 
-function ScoreGauge({ score, verdict, running }: { score: number; verdict: string; running: boolean }) {
+function ScoreGauge({
+  score,
+  verdict,
+  running,
+}: {
+  score: number;
+  verdict: string;
+  running: boolean;
+}) {
   const R = 52;
   const CIRC = Math.PI * R; // semicircle
   const pct = Math.max(0, Math.min(100, score)) / 100;
@@ -472,7 +513,14 @@ function ScoreGauge({ score, verdict, running }: { score: number; verdict: strin
   return (
     <div className="relative w-[148px] shrink-0">
       <svg viewBox="0 0 140 84" className="w-full">
-        <path d="M 18 74 A 52 52 0 0 1 122 74" fill="none" stroke="color-mix(in oklab, currentColor 12%, transparent)" className="text-fg" strokeWidth="10" strokeLinecap="round" />
+        <path
+          d="M 18 74 A 52 52 0 0 1 122 74"
+          fill="none"
+          stroke="color-mix(in oklab, currentColor 12%, transparent)"
+          className="text-fg"
+          strokeWidth="10"
+          strokeLinecap="round"
+        />
         <path
           d="M 18 74 A 52 52 0 0 1 122 74"
           fill="none"
@@ -519,10 +567,13 @@ function Timeline({ events, running }: { events: WirePayload["events"]; running:
       <ol className="max-h-[430px] space-y-0 overflow-y-auto px-4 py-2 font-mono text-[12.5px] leading-relaxed">
         {events.map((e, i) => {
           const tone =
-            e.level === "alert" ? "text-[#E05D5D]"
-            : e.level === "warn" ? "text-[#D9A13F]"
-            : e.level === "ok" ? "text-[#7A9E9F]"
-            : "text-fg-muted";
+            e.level === "alert"
+              ? "text-[#E05D5D]"
+              : e.level === "warn"
+                ? "text-[#D9A13F]"
+                : e.level === "ok"
+                  ? "text-[#7A9E9F]"
+                  : "text-fg-muted";
           return (
             <li key={i} className="flex gap-2.5 py-1">
               <span className="w-12 shrink-0 text-right text-fg-subtle tabular-nums">
@@ -563,7 +614,10 @@ function EvidenceMap({ graph, targetType }: { graph: GraphPayload | null; target
     } else {
       const angle = ((i - 1) / Math.max(1, graph.nodes.length - 1)) * Math.PI * 2;
       const radius = 105 + (i % 3) * 22;
-      pos.set(n.id, { x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * (radius * 0.72) });
+      pos.set(n.id, {
+        x: cx + Math.cos(angle) * radius,
+        y: cy + Math.sin(angle) * (radius * 0.72),
+      });
     }
   });
   const KIND_FILL: Record<string, string> = {
@@ -585,9 +639,16 @@ function EvidenceMap({ graph, targetType }: { graph: GraphPayload | null; target
           const b = pos.get(l.target);
           if (!a || !b) return null;
           return (
-            <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+            <line
+              key={i}
+              x1={a.x}
+              y1={a.y}
+              x2={b.x}
+              y2={b.y}
               stroke="color-mix(in oklab, currentColor 14%, transparent)"
-              className="text-fg" strokeWidth="1" />
+              className="text-fg"
+              strokeWidth="1"
+            />
           );
         })}
         {graph.nodes.map((n) => {
@@ -598,19 +659,32 @@ function EvidenceMap({ graph, targetType }: { graph: GraphPayload | null; target
           return (
             <g key={n.id}>
               {n.flag && n.flag !== "target" ? (
-                <circle cx={p.x} cy={p.y} r={isTarget ? 26 : 13} fill="none" stroke="#E05D5D" strokeDasharray="3 3" />
+                <circle
+                  cx={p.x}
+                  cy={p.y}
+                  r={isTarget ? 26 : 13}
+                  fill="none"
+                  stroke="#E05D5D"
+                  strokeDasharray="3 3"
+                />
               ) : null}
               <circle
-                cx={p.x} cy={p.y} r={isTarget ? 24 : 11}
-                fill={fill} fillOpacity={isTarget ? 0.92 : 0.55}
+                cx={p.x}
+                cy={p.y}
+                r={isTarget ? 24 : 11}
+                fill={fill}
+                fillOpacity={isTarget ? 0.92 : 0.55}
                 stroke={n.flag && n.flag !== "target" ? "#E05D5D" : "transparent"}
                 strokeWidth="1.5"
               />
               <text
-                x={p.x} y={p.y + (isTarget ? 38 : 24)}
+                x={p.x}
+                y={p.y + (isTarget ? 38 : 24)}
                 textAnchor="middle"
                 fontSize={isTarget ? 11 : 9.5}
-                fill={isTarget ? "currentColor" : "color-mix(in oklab, currentColor 62%, transparent)"}
+                fill={
+                  isTarget ? "currentColor" : "color-mix(in oklab, currentColor 62%, transparent)"
+                }
                 className="text-fg"
               >
                 {n.label.length > 30 ? `${n.label.slice(0, 28)}…` : n.label}
@@ -662,8 +736,8 @@ function Findings({ findings }: { findings: WirePayload["findings"] }) {
         <div>
           <p className="text-sm font-semibold text-[#7A9E9F]">All investigators returned clean</p>
           <p className="text-xs text-fg-muted">
-            No retraction signals, statistical violations, duplication, cartel
-            structure or synthetic-style markers were corroborated.
+            No retraction signals, statistical violations, duplication, cartel structure or
+            synthetic-style markers were corroborated.
           </p>
         </div>
       </div>
@@ -679,7 +753,9 @@ function Findings({ findings }: { findings: WirePayload["findings"] }) {
         return (
           <article key={f.id} className="rounded-lg border border-border bg-bg-elevated p-4">
             <div className="flex flex-wrap items-center gap-2">
-              <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide ring-1 ${style.chip}`}>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide ring-1 ${style.chip}`}
+              >
                 <AlertTriangle className="size-3" strokeWidth={2} />
                 {f.severity}
               </span>
@@ -707,7 +783,10 @@ function TrustLedger({ trust, distrust }: { trust: string[]; distrust: string[] 
         <ul className="mt-2 space-y-1.5">
           {trust.map((t, i) => (
             <li key={i} className="flex gap-2 text-[13px] text-fg-muted">
-              <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-[#7A9E9F]" strokeWidth={1.75} />
+              <CheckCircle2
+                className="mt-0.5 size-3.5 shrink-0 text-[#7A9E9F]"
+                strokeWidth={1.75}
+              />
               {t}
             </li>
           ))}
@@ -721,7 +800,10 @@ function TrustLedger({ trust, distrust }: { trust: string[]; distrust: string[] 
           ) : (
             distrust.map((t, i) => (
               <li key={i} className="flex gap-2 text-[13px] text-fg-muted">
-                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[#D97B3F]" strokeWidth={1.75} />
+                <AlertTriangle
+                  className="mt-0.5 size-3.5 shrink-0 text-[#D97B3F]"
+                  strokeWidth={1.75}
+                />
                 {t}
               </li>
             ))
