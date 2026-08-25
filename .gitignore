@@ -1,0 +1,23 @@
+# Dependencies / builds
+node_modules/
+dist/
+.output/
+.nitro/
+.vercel/
+.tanstack/
+
+# Local tooling state
+.claude/
+.node_modules.lock
+
+# QA artifacts (regenerate via scripts/page-sweep.mjs)
+screenshots/
+
+# Secrets & local env — the platform injects DATABASE_URL; never commit env files
+.env
+.env.*
+!.env.example
+
+# OS noise
+.DS_Store
+Thumbs.db

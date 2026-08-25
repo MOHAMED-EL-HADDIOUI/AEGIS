@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: >-
+  If you use AEGIS in your research or tooling, please cite this
+  repository (or the tech report derived from it).
+title: AEGIS — an agentic integrity system for scientific claims
+type: software
+authors:
+  - name: AEGIS contributors
+version: 0.1.0
+date-released: "2026-08-25"
+license: Apache-2.0
+repository-code: "https://github.com/aegis-integrity/aegis"
+keywords:
+  - scientific-integrity
+  - forensics
+  - reproducibility
+  - prompt-injection
+  - agent-evaluation
+abstract: >-
+  AEGIS investigates papers, models, and datasets with a swarm of
+  deterministic forensic agents (GRIM, p-curve, citation-cartel closedness,
+  duplication hashing, contamination scoring) plus an optional bounded LLM
+  judge, and emits an inspectable verdict dossier with per-agent precision,
+  recall, and F1 against gold cases.
