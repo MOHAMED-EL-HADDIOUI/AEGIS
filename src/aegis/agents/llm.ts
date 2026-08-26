@@ -23,6 +23,9 @@ import type { JudgeMeta } from "../types";
 export const JUDGE_PROMPT_VERSION = "v1.2026-08-25";
 const MODEL = process.env.XAI_MODEL ?? "grok-3-mini";
 const TIMEOUT_MS = 12_000;
+/** One bounded retry for transient x.ai failures (throttle / 5xx / network). */
+const RETRY_DELAY_MS = 600;
+const MAX_TOKENS = 600;
 const MAX_SCORE_DELTA = 15;
 
 export function llmConfigured(): boolean {
@@ -86,7 +89,7 @@ function buildUserPrompt(input: JudgeInput): string {
   return lines.join("\n");
 }
 
-function clampScore(v: unknown, base: number): number {
+export function clampScore(v: unknown, base: number): number {
   const n = Math.round(Number(v));
   const lo = Math.max(0, base - MAX_SCORE_DELTA);
   const hi = Math.min(100, base + MAX_SCORE_DELTA);
@@ -95,7 +98,7 @@ function clampScore(v: unknown, base: number): number {
 }
 
 /** Best-effort JSON extraction — models occasionally add prose around it. */
-function parseJudgeJson(raw: string): Record<string, unknown> | null {
+export function parseJudgeJson(raw: string): Record<string, unknown> | null {
   const start = raw.indexOf("{");
   const end = raw.lastIndexOf("}");
   if (start === -1 || end <= start) return null;
@@ -116,23 +119,37 @@ function parseJudgeJson(raw: string): Record<string, unknown> | null {
 export async function runJudge(input: JudgeInput): Promise<JudgeOutput | null> {
   if (!llmConfigured()) return null;
   try {
-    const res = await fetch("https://api.x.ai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${process.env.XAI_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        temperature: 0,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: buildUserPrompt(input) },
-        ],
-      }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (!res.ok) return null;
+    // Exactly one retry for transient failures (throttle, 5xx, network blip):
+    // the judge must never wedge the pipeline, but a lone hiccup shouldn't
+    // silently downgrade an investigation to heuristic-only scoring.
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 2 && !res; attempt += 1) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+      try {
+        const r = await fetch("https://api.x.ai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${process.env.XAI_API_KEY}`,
+          },
+          body: JSON.stringify({
+            model: MODEL,
+            temperature: 0,
+            max_tokens: MAX_TOKENS,
+            messages: [
+              { role: "system", content: SYSTEM_PROMPT },
+              { role: "user", content: buildUserPrompt(input) },
+            ],
+          }),
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        });
+        if (r.status === 429 || r.status >= 500) continue; // transient — retry once
+        res = r;
+      } catch {
+        /* timeout / network — fall through to the single retry */
+      }
+    }
+    if (!res || !res.ok) return null;
     const body = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
@@ -177,14 +194,28 @@ export function inventionRate(
   return { rate: invented / citations.length, checked: citations.length, invented };
 }
 
+/** Where an LLM verdict came from — recorded on the dossier for auditability. */
+export interface JudgeProvenance {
+  promptVersion: string;
+  model: string;
+}
+
+/** Model id the judge runs under (exposed for provenance fields and tests). */
+export function judgeModel(): string {
+  return MODEL;
+}
+
 /** Trace-friendly one-liner for the dossier timeline. */
 export function judgeMetaOf(
   mode: JudgeMeta["mode"],
   inv: ReturnType<typeof inventionRate>,
+  provenance?: JudgeProvenance,
 ): JudgeMeta {
   return {
     mode,
     inventionRate: inv.rate === null ? null : Math.round(inv.rate * 1000) / 1000,
     citationsChecked: inv.checked,
+    promptVersion: mode === "llm" && provenance ? provenance.promptVersion : null,
+    model: mode === "llm" && provenance ? provenance.model : null,
   };
 }

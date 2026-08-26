@@ -14,6 +14,7 @@
  * Relative imports only — this module is loaded outside the bundler too.
  */
 import type { Sql } from "./db";
+import { launchCase } from "./aegis-launch.ts";
 import type { TargetType } from "../aegis/types";
 
 /** Signature of orchestrator.runInvestigation (imported lazily below). */
@@ -48,6 +49,47 @@ async function defaultSql(): Promise<Sql> {
 const POLL_MS = 600;
 const HEARTBEAT_EVERY_MS = 12_000;
 const MAX_STREAM_MS = 10 * 60_000;
+
+// ── abuse limits ──────────────────────────────────────────────────────────────
+// POST /v1/cases spends real compute (an eight-agent pipeline), so launches are
+// throttled per client IP, capped globally, and optionally gated behind a
+// shared bearer token (set AEGIS_V1_TOKEN to turn the gate on). GETs stay open:
+// they are cheap reads, and the SSE stream is one long-lived request.
+const RATE_CAPACITY = 10; // burst
+const RATE_REFILL_PER_SEC = 1 / 6; // sustained ≈ 10 launches/min per IP
+const MAX_CONCURRENT = 5;
+
+const buckets = new Map<string, { tokens: number; last: number }>();
+
+function clientIp(req: Request): string {
+  const fwd = req.headers.get("x-forwarded-for");
+  return fwd?.split(",")[0]?.trim() || "local";
+}
+
+/** Token-bucket throttle. Returns seconds until the next launch may proceed. */
+function rateLimitDelay(ip: string): number {
+  const now = Date.now();
+  const b = buckets.get(ip) ?? { tokens: RATE_CAPACITY, last: now };
+  b.tokens = Math.min(RATE_CAPACITY, b.tokens + ((now - b.last) / 1000) * RATE_REFILL_PER_SEC);
+  b.last = now;
+  buckets.set(ip, b);
+  if (b.tokens >= 1) {
+    b.tokens -= 1;
+    if (buckets.size > 10_000) {
+      // Opportunistic GC — idle entries must not accumulate forever.
+      for (const [k, v] of buckets) if (now - v.last > 3_600_000) buckets.delete(k);
+    }
+    return 0;
+  }
+  return Math.ceil((1 - b.tokens) / RATE_REFILL_PER_SEC);
+}
+
+/** When AEGIS_V1_TOKEN is set, writes must present it as a bearer token. */
+function authorized(req: Request): boolean {
+  const token = process.env.AEGIS_V1_TOKEN;
+  if (!token) return true; // open by default — deployers opt into the gate
+  return req.headers.get("authorization") === `Bearer ${token}`;
+}
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -97,21 +139,23 @@ async function createCase(req: Request, opts: V1Options): Promise<Response> {
   const meta = await resolveTarget(sql, targetType, targetId);
   if (!meta) return json({ error: `unknown ${targetType} '${targetId}'` }, 404);
 
-  const id = `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const verRows = await sql.query<{ value: unknown }>(
-    "select value from aeg_meta where key='corpus_version'",
+  // Global ceiling: each case detaches an eight-agent pipeline, so refuse when
+  // too many are already live instead of queueing silently forever.
+  const running = await sql.query<{ n: string }>(
+    "select count(*)::text as n from aeg_investigations where status='running'",
   );
-  const corpusVersion = Number(verRows[0]?.value ?? 0);
-  await sql.query(
-    `insert into aeg_investigations
-       (id, target_type, target_id, target_label, corpus_version, status, started_ms)
-     values ($1,$2,$3,$4,$5,'running',$6)`,
-    [id, targetType, targetId, meta.label, corpusVersion, Date.now()],
-  );
+  if (Number(running[0]?.n ?? 0) >= MAX_CONCURRENT) {
+    return json({ error: "server busy — too many investigations running" }, 503, {
+      "retry-after": "30",
+    });
+  }
 
+  // Shared lifecycle with the server-fn launcher; the orchestrator marks the
+  // row 'failed' itself if the pipeline dies (never a zombie 'running').
+  const id = await launchCase(sql, targetType as TargetType, targetId, meta.label);
   void (opts.run ?? (await defaultRunner()))(targetType as TargetType, targetId, {
     invId: id,
-  }).catch(() => undefined);
+  }).catch(() => undefined); // suppresses the rethrown error's unhandled-rejection
 
   return json({ id, status: "running", targetLabel: meta.label }, 201, {
     location: `/v1/cases/${encodeURIComponent(id)}`,
@@ -123,7 +167,7 @@ interface DossierRow {
   target_type: TargetType;
   target_id: string;
   target_label: string;
-  status: "running" | "complete";
+  status: "running" | "complete" | "failed";
   score: number;
   verdict: string;
   summary: string;
@@ -214,15 +258,16 @@ async function getCaseEvents(req: Request, id: string, sql: Sql): Promise<Respon
             "select status from aeg_investigations where id = $1",
             [id],
           );
-          if (status[0]?.status === "complete") {
+          const st = status[0]?.status;
+          if (st === "complete" || st === "failed") {
             // Flush any tail written between our last query and the status
-            // read, then tell the client the dossier is sealed.
+            // read, then tell the client the case reached its terminal state.
             const tail = await sql.query<{ seq: number }>(
               "select seq from aeg_events where investigation_id = $1 and seq > $2 order by seq desc limit 1",
               [id, cursor],
             );
             if (tail[0]) continue; // more rows landed — one more pass
-            send(`event: complete\ndata: {"id":${JSON.stringify(id)}}\n\n`);
+            send(`event: ${st}\ndata: {"id":${JSON.stringify(id)}}\n\n`);
             break;
           }
           if (Date.now() - lastEmit > HEARTBEAT_EVERY_MS) {
@@ -252,11 +297,7 @@ async function getCaseEvents(req: Request, id: string, sql: Sql): Promise<Respon
   });
 }
 
-/**
- * Router. Returns undefined for anything outside /v1/* so callers fall
- * through to the rest of the app untouched.
- */
-export async function handleV1Request(
+async function route(
   req: Request,
   opts: V1Options = {},
 ): Promise<Response | undefined> {
@@ -267,7 +308,20 @@ export async function handleV1Request(
   const parts = path.split("/").filter(Boolean); // ['v1', 'cases', id?, 'events'?]
   if (parts[1] !== "cases") return json({ error: "not found" }, 404);
 
-  if (parts.length === 2 && req.method === "POST") return createCase(req, opts);
+  if (parts.length === 2 && req.method === "POST") {
+    if (!authorized(req)) {
+      return json({ error: "unauthorized" }, 401, {
+        "www-authenticate": 'Bearer realm="aegis-v1"',
+      });
+    }
+    const wait = rateLimitDelay(clientIp(req));
+    if (wait > 0) {
+      return json({ error: "rate limited — slow down" }, 429, {
+        "retry-after": String(wait),
+      });
+    }
+    return createCase(req, opts);
+  }
   if (parts.length >= 3 && req.method === "GET") {
     const id = decodeURIComponent(parts[2]!);
     const sql = opts.sql ?? (await defaultSql());
@@ -275,4 +329,31 @@ export async function handleV1Request(
     if (parts.length === 3) return getCase(id, sql);
   }
   return json({ error: "method or path not supported" }, 405);
+}
+
+/**
+ * Public entry point: routes /v1/* with a request id, a structured access log
+ * and a catch-all 500, so transport plugins never see a bare throw. Returns
+ * undefined off /v1/* — callers fall through to the rest of the app.
+ */
+export async function handleV1Request(
+  req: Request,
+  opts: V1Options = {},
+): Promise<Response | undefined> {
+  const reqId = crypto.randomUUID().slice(0, 8);
+  const started = Date.now();
+  try {
+    const res = await route(req, opts);
+    if (!res) return undefined;
+    console.log(
+      `[v1 ${reqId}] ${req.method} ${new URL(req.url).pathname} -> ${res.status} (${Date.now() - started}ms)`,
+    );
+    return res;
+  } catch (err) {
+    console.error(
+      `[v1 ${reqId}] ${req.method} ${new URL(req.url).pathname} failed (${Date.now() - started}ms):`,
+      err,
+    );
+    return json({ error: "internal error" }, 500);
+  }
 }

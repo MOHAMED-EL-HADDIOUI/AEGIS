@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      # The sandbox carries this flag in .grok/app-env.json, which is
+      # deliberately untracked; CI states it explicitly so dev/build/preview
+      # agree exactly as they do locally. A real env var always wins over the
+      # file (see scripts/with-app-env.mjs), so this matches deployed reality.
+      VITE_AUTH_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Corpus generator invariants
+        run: node scripts/corpus-check.mjs
+
+      - name: Unit tests (AEGIS-owned suites)
+        # The platform-template suites (grok-pwa-plugin, with-app-env,
+        # check-auth-invariant, migration-plan, brand-check, sign-out-plan,
+        # browser-smoke-verdict) assert sandbox-only branding/symlink state and
+        # are excluded by policy — platform chrome is owned upstream.
+        run: |
+          node --test scripts/aegis-v1.test.mjs scripts/openalex.test.mjs scripts/gt-guardrail.test.mjs
+          node --experimental-strip-types --test src/lib/app-data/app-data.test.ts src/lib/auth/gate-identity.test.ts src/aegis/forensics/forensics.test.ts src/aegis/agents/llm.test.ts
+
+      - name: Build
+        run: npm run build
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Start the built preview (127.0.0.1:8081)
+        run: |
+          npm run preview &
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:8081 >/dev/null && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8081 > /dev/null || { echo "preview never came up"; exit 1; }
+
+      - name: E2E smoke (seed → investigate → eval)
+        run: node scripts/aegis-smoke.mjs http://127.0.0.1:8081
+
+      - name: Page sweep (every route, desktop + mobile)
+        run: node scripts/page-sweep.mjs http://127.0.0.1:8081
+
+      - name: Upload QA screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-screenshots
+          path: screenshots/
+          if-no-files-found: ignore

@@ -10,6 +10,8 @@ import { runEval, lastEval, type EvalReport } from "@/aegis/eval/runner";
 import { hybridSearch } from "@/aegis/retrieval/hybrid";
 import { seedCorpus } from "@/aegis/seed/corpus-db";
 import { CORPUS_VERSION } from "@/aegis/seed/corpus";
+import type { Sql } from "./db";
+import { corpusVersionOf, launchCase } from "./aegis-launch";
 import type { InvestigationPayload, TargetType, TraceEvent, Finding } from "@/aegis/types";
 
 // ── search ───────────────────────────────────────────────────────────────────
@@ -50,31 +52,7 @@ export const searchCorpus = createServerFn({ method: "GET" })
       };
     }
 
-    const papers = await sql.query<{ id: string; title: string; abstract: string; year: number; status: string }>(
-      "select id, title, abstract, year, status from aeg_papers",
-    );
-    const models = await sql.query<{ id: string; name: string; task: string; year: number }>(
-      "select id, name, task, year from aeg_models",
-    );
-    const datasets = await sql.query<{ id: string; name: string; modality: string; year: number }>(
-      "select id, name, modality, year from aeg_datasets",
-    );
-
-    const meta = new Map<string, { kind: TargetType; sub: string }>();
-    const docs = [
-      ...papers.map((p) => {
-        meta.set(p.id, { kind: "paper", sub: `paper · ${p.status}` });
-        return { id: p.id, title: p.title, body: `${p.title}\n${p.abstract}`, year: p.year };
-      }),
-      ...models.map((m) => {
-        meta.set(m.id, { kind: "model", sub: `model · ${m.task}` });
-        return { id: m.id, title: m.name, body: `${m.name} ${m.task}`, year: m.year };
-      }),
-      ...datasets.map((d) => {
-        meta.set(d.id, { kind: "dataset", sub: `dataset · ${d.modality}` });
-        return { id: d.id, title: d.name, body: `${d.name} ${d.modality}`, year: d.year };
-      }),
-    ];
+    const { docs, meta } = await searchIndex(sql);
     const ranked = hybridSearch(docs, query, 10);
     return {
       hits: ranked.map((r) => ({
@@ -87,6 +65,56 @@ export const searchCorpus = createServerFn({ method: "GET" })
     };
   });
 
+/**
+ * The searchable corpus only changes when the corpus is reseeded (live
+ * OpenAlex rows land inside seedCorpus, before the version stamp), so the
+ * full doc list is cached per corpus_version for the server process lifetime:
+ * the first keystroke pays three whole-table reads plus the rebuild, and
+ * every keystroke after that reuses the warm index. Reseeding bumps
+ * aeg_meta.corpus_version, which invalidates it naturally — no TTL to tune.
+ */
+type SearchDoc = { id: string; title: string; body: string; year?: number };
+let searchIndexCache: {
+  version: number;
+  docs: SearchDoc[];
+  meta: Map<string, { kind: TargetType; sub: string }>;
+} | null = null;
+
+async function searchIndex(sql: Sql) {
+  const version = await corpusVersionOf(sql);
+  if (searchIndexCache && searchIndexCache.version === version) {
+    return searchIndexCache;
+  }
+
+  const papers = await sql.query<{ id: string; title: string; abstract: string; year: number; status: string }>(
+    "select id, title, abstract, year, status from aeg_papers",
+  );
+  const models = await sql.query<{ id: string; name: string; task: string; year: number }>(
+    "select id, name, task, year from aeg_models",
+  );
+  const datasets = await sql.query<{ id: string; name: string; modality: string; year: number }>(
+    "select id, name, modality, year from aeg_datasets",
+  );
+
+  const meta = new Map<string, { kind: TargetType; sub: string }>();
+  const docs: SearchDoc[] = [
+    ...papers.map((p) => {
+      meta.set(p.id, { kind: "paper", sub: `paper · ${p.status}` });
+      return { id: p.id, title: p.title, body: `${p.title}\n${p.abstract}`, year: p.year };
+    }),
+    ...models.map((m) => {
+      meta.set(m.id, { kind: "model", sub: `model · ${m.task}` });
+      return { id: m.id, title: m.name, body: `${m.name} ${m.task}`, year: m.year };
+    }),
+    ...datasets.map((d) => {
+      meta.set(d.id, { kind: "dataset", sub: `dataset · ${d.modality}` });
+      return { id: d.id, title: d.name, body: `${d.name} ${d.modality}`, year: d.year };
+    }),
+  ];
+  searchIndexCache = { version, docs, meta };
+  return searchIndexCache;
+}
+
 // ── investigations ──────────────────────────────────────────────────────────
 
 /** Launch an investigation; returns immediately, pipeline runs in background. */
@@ -97,20 +125,13 @@ export const launchInvestigation = createServerFn({ method: "POST" })
     const meta = await resolveTargetMeta(sql, data.targetType, data.targetId);
     if (!meta) throw new Error(`Unknown ${data.targetType} '${data.targetId}'`);
 
-    const id = `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const startedMs = Date.now();
-    await sql.query(
-      `insert into aeg_investigations
-         (id, target_type, target_id, target_label, corpus_version, status, started_ms)
-       values ($1,$2,$3,$4,$5,'running',$6)`,
-      [id, data.targetType, data.targetId, meta.label, await corpusVersion(sql), startedMs],
+    const id = await launchCase(sql, data.targetType, data.targetId, meta.label);
+    // Detached run: the orchestrator marks the row 'failed' itself when the
+    // pipeline dies (never a zombie 'running'); this catch only suppresses
+    // that rethrown error's unhandled-rejection.
+    void runInvestigation(data.targetType, data.targetId, { invId: id }).catch(
+      () => undefined,
     );
-    void runInvestigation(data.targetType, data.targetId, { invId: id }).catch(async (err) => {
-      await sql.query(
-        "update aeg_investigations set status='complete', verdict='Error', summary=$2, finished_ms=$3 where id=$1",
-        [id, `Pipeline failed: ${String(err)}`, Date.now()],
-      ).catch(() => undefined);
-    });
     return { id };
   });
 
@@ -135,7 +156,7 @@ export interface WirePayload {
   targetType: TargetType;
   targetId: string;
   targetLabel: string;
-  status: "running" | "complete";
+  status: "running" | "complete" | "failed";
   score: number;
   verdict: string;
   summary: string;
@@ -154,7 +175,7 @@ export const getInvestigation = createServerFn({ method: "GET" })
     const sql = await getSql();
     const inv = await sql.query<{
       id: string; target_type: TargetType; target_id: string; target_label: string;
-      status: "running" | "complete"; score: number; verdict: string; summary: string;
+      status: "running" | "complete" | "failed"; score: number; verdict: string; summary: string;
       trust: unknown; distrust: unknown; dissent: unknown;
       started_ms: number | string; finished_ms: number | null;
     }>(
@@ -212,7 +233,7 @@ export interface RecentInvestigation {
   targetType: TargetType;
   targetId: string;
   targetLabel: string;
-  status: "running" | "complete";
+  status: "running" | "complete" | "failed";
   score: number;
   verdict: string;
   startedMs: number;
@@ -223,7 +244,7 @@ export const listInvestigations = createServerFn({ method: "GET" })
     const sql = await getSql();
     const rows = await sql.query<{
       id: string; target_type: TargetType; target_id: string; target_label: string;
-      status: "running" | "complete"; score: number; verdict: string; started_ms: number | string;
+      status: "running" | "complete" | "failed"; score: number; verdict: string; started_ms: number | string;
     }>(
       "select id, target_type, target_id, target_label, status, score, verdict, started_ms from aeg_investigations order by started_ms desc limit 12",
     );
@@ -417,10 +438,4 @@ async function resolveTargetMeta(
   }
   const r = await sql.query<{ name: string }>("select name from aeg_datasets where id=$1", [id]);
   return r[0] ? { label: r[0].name } : null;
-}
-
-async function corpusVersion(sql: Awaited<ReturnType<typeof getSql>>): Promise<number> {
-  const rows = await sql.query<{ value: unknown }>("select value from aeg_meta where key='corpus_version'");
-  const n = Number(rows[0]?.value);
-  return Number.isFinite(n) ? n : 0;
 }

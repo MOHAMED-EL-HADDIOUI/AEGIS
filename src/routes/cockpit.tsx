@@ -60,6 +60,7 @@ const AGENT_LABELS: Record<string, string> = {
   "blue-team": "Blue Team",
   judge: "Judge",
   report: "Report",
+  system: "System",
 };
 
 function Cockpit() {
@@ -94,7 +95,7 @@ function Cockpit() {
   return (
     <div className="min-h-dvh bg-bg text-fg">
       <SiteHeader />
-      <main className="mx-auto max-w-7xl px-4 py-10 sm:px-6">
+      <main id="main" className="mx-auto max-w-7xl px-4 py-10 sm:px-6">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-accent">
@@ -210,6 +211,18 @@ function SeedGate({
   );
 }
 
+/** Re-renders on a slow tick while a run is open, so staleness can be shown. */
+function useNow(activeSince: number | null): number {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (activeSince === null) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), 4000);
+    return () => window.clearInterval(t);
+  }, [activeSince]);
+  return now;
+}
+
 function Console({ seeded }: { seeded: boolean }) {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -218,6 +231,7 @@ function Console({ seeded }: { seeded: boolean }) {
   const [graph, setGraph] = useState<GraphPayload | null>(null);
   const [recent, setRecent] = useState<RecentInvestigation[]>([]);
   const pollRef = useRef<number | null>(null);
+  const now = useNow(payload?.status === "running" ? payload.startedMs : null);
 
   const refreshRecent = useCallback(() => {
     listInvestigations()
@@ -268,7 +282,7 @@ function Console({ seeded }: { seeded: boolean }) {
     // Optimistic append from the stream — snapshots remain authoritative.
     const appendEvent = (e: TraceEvent) => {
       setPayload((prev) => {
-        if (!prev || prev.id !== invId || prev.status === "complete") return prev;
+        if (!prev || prev.id !== invId || prev.status !== "running") return prev;
         if (prev.events.some((x) => keyOf(x) === keyOf(e))) return prev;
         return { ...prev, events: [...prev.events, e] };
       });
@@ -285,6 +299,7 @@ function Console({ seeded }: { seeded: boolean }) {
         }
       });
       es.addEventListener("complete", finalize);
+      es.addEventListener("failed", finalize);
       // onerror: EventSource retries on its own; the watchdog covers dead paths.
     } catch {
       /* no EventSource — watchdog polling handles it */
@@ -295,7 +310,7 @@ function Console({ seeded }: { seeded: boolean }) {
         .then((snap) => {
           if (!alive || !snap) return;
           setPayload(snap);
-          if (snap.status === "complete") {
+          if (snap.status !== "running") {
             if (pollRef.current) window.clearInterval(pollRef.current);
             pollRef.current = null;
             es?.close();
@@ -348,6 +363,8 @@ function Console({ seeded }: { seeded: boolean }) {
   }
 
   const running = payload?.status === "running";
+  const stuckRunning =
+    payload !== null && payload.status === "running" && now - payload.startedMs > 90_000;
 
   return (
     <div className="mt-8 grid gap-6 lg:grid-cols-[340px_minmax(0,1fr)]">
@@ -404,7 +421,7 @@ function Console({ seeded }: { seeded: boolean }) {
                   <VerdictDot verdict={r.verdict} status={r.status} />
                   <span className="min-w-0 flex-1 truncate text-fg-muted">{r.targetLabel}</span>
                   <span className="font-mono text-xs text-fg-subtle">
-                    {r.status === "complete" ? r.score : "…"}
+                    {r.status === "complete" ? r.score : r.status === "failed" ? "✕" : "…"}
                   </span>
                 </button>
               </li>
@@ -435,6 +452,7 @@ function Console({ seeded }: { seeded: boolean }) {
                   score={payload.score}
                   verdict={payload.verdict}
                   running={payload.status === "running"}
+                  failed={payload.status === "failed"}
                 />
               </div>
               {payload.status === "complete" ? (
@@ -448,6 +466,21 @@ function Console({ seeded }: { seeded: boolean }) {
                 </button>
               ) : null}
             </header>
+
+            {payload.status === "failed" ? (
+              <div className="flex items-start gap-3 rounded-lg border border-[#E05D5D]/30 bg-[#E05D5D]/10 p-5">
+                <XCircle className="size-6 shrink-0 text-[#E05D5D]" strokeWidth={1.5} />
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-[#E05D5D]">Investigation failed</p>
+                  <p className="mt-1 break-words text-xs text-fg-muted">{payload.summary}</p>
+                </div>
+              </div>
+            ) : stuckRunning ? (
+              <p className="flex items-center gap-2 rounded-md bg-[#D9A13F]/10 p-3 text-xs text-[#D9A13F] ring-1 ring-[#D9A13F]/30">
+                <AlertTriangle className="size-4 shrink-0" strokeWidth={1.75} />
+                Still investigating after {Math.round((now - payload.startedMs) / 1000)}s — most runs finish within a minute.
+              </p>
+            ) : null}
 
             <div className="grid gap-6 xl:grid-cols-[minmax(0,5fr)_minmax(0,4fr)]">
               <Timeline events={payload.events} running={!!running} />
@@ -480,7 +513,12 @@ function TypeChip({ type }: { type: string }) {
 }
 
 function VerdictDot({ verdict, status }: { verdict: string; status: string }) {
-  const color = status !== "complete" ? "#8B93A1" : (BAND_COLOR[verdict] ?? "#8B93A1");
+  const color =
+    status === "failed"
+      ? "#E05D5D"
+      : status !== "complete"
+        ? "#8B93A1"
+        : (BAND_COLOR[verdict] ?? "#8B93A1");
   return <span className="size-2 shrink-0 rounded-full" style={{ background: color }} />;
 }
 
@@ -501,17 +539,26 @@ function ScoreGauge({
   score,
   verdict,
   running,
+  failed = false,
 }: {
   score: number;
   verdict: string;
   running: boolean;
+  failed?: boolean;
 }) {
   const R = 52;
   const CIRC = Math.PI * R; // semicircle
-  const pct = Math.max(0, Math.min(100, score)) / 100;
-  const color = BAND_COLOR[verdict] ?? "#8B93A1";
+  const dead = failed || verdict === "Failed";
+  const pct = running || dead ? 0 : Math.max(0, Math.min(100, score)) / 100;
+  const color = dead ? "#E05D5D" : (BAND_COLOR[verdict] ?? "#8B93A1");
+  const label = running ? "investigating" : dead ? "failed" : verdict;
+  const spoken = running ? "pending" : dead ? "unavailable" : `${score} out of 100`;
   return (
-    <div className="relative w-[148px] shrink-0">
+    <div
+      className="relative w-[148px] shrink-0"
+      role="img"
+      aria-label={`Integrity score ${spoken} — ${label}`}
+    >
       <svg viewBox="0 0 140 84" className="w-full">
         <path
           d="M 18 74 A 52 52 0 0 1 122 74"
@@ -533,10 +580,10 @@ function ScoreGauge({
       </svg>
       <div className="-mt-12 text-center">
         <p className="font-mono text-3xl font-semibold tabular-nums" style={{ color }}>
-          {running ? "…" : score}
+          {running ? "…" : dead ? "—" : score}
         </p>
         <p className="text-[11px] uppercase tracking-[0.14em]" style={{ color }}>
-          {running ? "investigating" : verdict}
+          {label}
         </p>
       </div>
     </div>
@@ -550,7 +597,11 @@ function Timeline({ events, running }: { events: WirePayload["events"]; running:
   }, [events.length]);
 
   return (
-    <div className="rounded-lg border border-border bg-bg-elevated">
+    <div
+      className="rounded-lg border border-border bg-bg-elevated"
+      role="log"
+      aria-live="polite"
+    >
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
         <p className="flex items-center gap-2 text-xs uppercase tracking-[0.14em] text-fg-subtle">
           <Activity className="size-3.5" strokeWidth={1.75} />

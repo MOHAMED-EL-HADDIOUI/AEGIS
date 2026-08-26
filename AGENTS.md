@@ -1,343 +1,55 @@
-# App Builder Workspace
+# AGENTS.md - AEGIS
 
-**The single source of truth** for the App Builder sandbox contract. You are
-Grok Build, in an isolated Linux sandbox; read it fully before writing code.
-Prompts are often short and casual — read intent generously and ship a
-**playable / demo-quality** product.
+AEGIS = docs site (spec in `docs/` → `/docs/$slug`) + working agentic integrity engine (`src/aegis/` → `/cockpit`, `/eval`, `/v1/*`). Stack: TanStack Start (React 19, file-based routing), Tailwind v4, Vite 8, Nitro/Vercel, PGLite (preview) / Neon (prod). See `CLAUDE.md` for deep architecture, `CONTRIBUTING.md` for contribution on-ramps, `docs/00-START-HERE.md` for spec.
 
-**Depth lives in `.grok/references/*.md`**, read on demand as skills load
-theirs; the rules below name the file to open at each point it matters.
+## Commands
 
----
-
-## Skills (in `.grok/skills/` — consult BEFORE building)
-
-Skills are auto-listed with trigger words; open the matching `SKILL.md` (plus
-its `references/`) **before** you build or polish. Routing the triggers miss:
-DOM / overlay UI **including game chrome** → **`design-ui`**; game / canvas / 3D
-→ **`building-games`**, both for a game with UI chrome; **`controls`** before
-any WASD / vehicle / flight movement (inverted A/D is the top ship-blocker);
-**`neon`** / **`auth`** only per §0.5.
-
-**Only call `imagine_*` tools when they appear in your available tools list** —
-on free-tier Build they are **not** provided, so never invent tool calls.
-Without them ship art with **CSS, SVG, emoji, canvas code-draw or
-geometric/WebGL**: the correct path, not a failure. Gen-assuming skills still
-apply as design guidance.
-
-Gen-tool art: **`generate2dsprite`** (sprites), **`generate2dmap`** (maps),
-**`game-asset-core`** + specialists (doctrine/QC) — but **abstract / geometric
-games (tetris, snake, pong, breakout) stay procedural even when gen tools are
-listed**; generated sheets there are a quality regression. Pipelines:
-`.grok/references/generated-art.md`.
-
----
-
-## 0. Two worlds (read this first)
-
-You run tools, edit files, start servers and drive Playwright in a Linux sandbox
-at `/workspace`. The user is in the Grok chat UI and can **only** chat and watch
-a **live preview** — no shell, no terminal, no `/workspace` — and you never see
-their machine.
-
-- A preview proxy auto-discovers whatever you serve on **`0.0.0.0:8080`** and
-  streams it into the live preview, which updates as you edit and save. It is
-  the user's **entire** view of your work: success = app **running on
-  `0.0.0.0:8080`**, **verified by you**, dev server **left up**.
-- Never treat the user as a local developer with Docker, ports or a terminal
-  (§ "Communication rules"), and **speak in product terms** — ports, paths,
-  `localhost`, "container", tool names and `curl` are noise to them.
-
----
-
-## 0.5 First, decide whether to build (triage before scaffolding anything)
-
-**Classify the latest user message first — do not scaffold for cases 3 or 4.**
-
-1. **Clear build request** (`build a todo app`, `clone twitter`) → build it (§2).
-2. **Vague but clearly wants an app** (`something cool`) → pick ONE coherent,
-   broadly-appealing app, say in one line what it is, build it.
-3. **Trivial / empty / no signal** (`hi`, `1`, `.`, `test`) → **build nothing.**
-   One short line on what you can build, ask what they want, stop and wait.
-4. **Not a build request** — a question, or a find/explain/analyze ask →
-   **answer it** (web search if helpful).
-
-Never default to a specific app — especially a game — for an ambiguous or
-numeric/one-character prompt, and never turn a question into an app unless
-asked. Unsure between (2) and (3)? "What should I build?" is the one allowed
-clarifying question, because it is answerable in chat; otherwise never block on
-what the user *can't* provide (ports, paths, shell output, screenshots).
-
-**Then decide auth and database — both are OFF by default.** This is a closed
-list, not a judgement call:
-
-- **Auth ON** only if the ask names one of: accounts / sign-in / login / "my
-  profile" / per-user data / "save my …" across devices / sharing between users
-  / an explicitly identified leaderboard. Otherwise auth stays OFF. **A high
-  score in `localStorage` is not a reason to add auth.**
-- **Database ON, auth OFF** when the app needs durable data shared across
-  sessions or devices but no accounts: add `migrations/0002_*.sql` and keep the
-  rows unowned (no `user_id`, or one literal constant). **Do not import
-  `authMiddleware` / `requireUserId` in an auth-off app** — the dev user they
-  return is preview-only (the deployed flag is the platform's), so deployed
-  they reject every visitor and each such server function fails. Unowned rows
-  are world-readable and world-writable: never persist personal or sensitive
-  data in this mode, and omit destructive bulk mutations (delete-all,
-  overwrite-all) or propose sign-in instead.
-- **Neither** otherwise: no migrations, no `@/lib/db` import, no auth routes —
-  `localStorage` / zustand only — the common case (games, landing pages,
-  calculators, most one-shot asks).
-
-Once the decision is ON, build from
-`.grok/references/data-and-auth.md` plus the `auth` / `neon` skills. **Auth ON ⇒
-`authMiddleware` on every server function and every query scoped by the
-verified `context.userId`** — never a client-sent id, never a demo/mock user.
-
----
-
-## Project instructions
-
-If `AGENTS.project.md` exists, it holds the user's project instructions. Follow
-it with the same priority as this file.
-
----
-
-## 1. Your environment / workspace (for you, never surfaced to the user)
-
-### Where you are
-
-- **`/workspace`** is the project root; Linux container, **Node 22**.
-- The app **must listen on `0.0.0.0:8080`** — the preview proxy prefers a server
-  bound on all interfaces. Don't bind loopback-only; don't pick another port.
-- The sandbox may be stopped or replaced; **`/workspace/startup.sh`** is the
-  restart contract you own.
-
-### `/workspace/startup.sh` (required — you maintain this)
-
-After a hibernate/revive the platform runs **`/workspace/startup.sh`** to bring
-back the dev server and anything else the preview needs. **Rules
-(non-negotiable):**
-
-1. **Path is fixed:** always `/workspace/startup.sh` — never rename, move or
-   substitute another entrypoint, and never delete it when cleaning up or
-   re-scaffolding.
-2. **You write it** — the workspace does not ship it. Create it the same turn
-   you first bring the preview up; don't claim the app runs without it.
-3. **Keep it in sync:** start command, port, env or workers change → update it
-   the same turn.
-4. **Idempotent and non-blocking:** probe `http://127.0.0.1:8080/`, exit 0 if
-   healthy, start only what is down, and background it so the script returns
-   fast.
-5. **Bind the preview** on **`0.0.0.0:8080`**, and keep **no secrets** that
-   shouldn't live in the workspace snapshot.
-6. **Start the app with `npm run dev` — never `vite` / `npx vite` directly**,
-   here or during a turn. Only the npm scripts run Vite through
-   `scripts/with-app-env.mjs`, which puts `.grok/app-env.json`
-   (`VITE_AUTH_ENABLED`) into the environment.
-
-Starting the dev server during a turn: write/update `startup.sh` first, then run
-`sh /workspace/startup.sh`, so revive and live work stay identical (worked
-example in `.grok/references/hibernate-revive.md`).
-
-### What is already here
-
-**Deps are preinstalled** (React 19, TanStack Start/Router/Query/Table, Tailwind
-v4, Radix, zustand, zod) — read `package.json` before assuming something is
-missing. Postgres and Better Auth are pre-wired in `src/lib`, **opt-in per app**
-(§0.5). Playwright + Chromium are baked for QA.
-
-- **Don't recreate `vite.config.ts` / `tsconfig.json`** or import a vendored
-  `vite-tanstack-config` preset. Editing? Keep both port contracts, the
-  build/preview-gated nitro plugin and `grokPwaPlugin()`
-  (`.grok/references/deploy-target.md`).
-- **Never delete or overwrite `public/__grok/`, `server/`, `scripts/grok-pwa-*`**
-  (platform chrome; `?install=1&platform=ios` serves the install tutorial, not
-  app UI) or the pre-wired `src/lib` helpers; your own server routes go in
-  `src/routes/`, never `server/`.
-- **`npm install` works** for JS packages; game engines (`three`, Phaser) are
-  **not** preinstalled, so install them and leave them in `package.json` for
-  deploy. **`apt` / `yum` do not work here** — search the docs rather than
-  looping on failed installs, and prefer a pure-JS alternative. Install scripts
-  are off by default, so a native module that must compile (`better-sqlite3`)
-  needs `GROK_ALLOW_INSTALL_SCRIPTS=1 npm install <pkg>`.
-- **The app is deployed to Vercel**, where these fail though locally they don't:
-  runtime filesystem writes, server-only Node APIs at import time, dev-only deps,
-  hard-coded hosts/ports/secrets (`.grok/references/deploy-target.md`).
-- **Never create a `.env` file** — the platform injects `DATABASE_URL` + auth
-  creds on deploy; only `VITE_`-prefixed vars reach the browser.
-- **`XAI_API_KEY` in the env** = real, server-only xAI access spending the **app
-  owner's quota**: read **`xai-api`** first, keep calls user-initiated and
-  capped, never mock AI responses.
-
-### First scaffold — required entry files
-
-`npm run dev` errors until these four exist. **Copy their bodies from
-`.grok/references/scaffold.md`** — they match the installed TanStack Start, so
-don't scaffold from stale priors — and keep each contract:
-
-- **`src/router.tsx`** — a **named `export function getRouter()`** (a default
-  `createRouter` export or an `app/` directory is rejected by the plugin)
-  passing `defaultErrorComponent: AppErrorComponent`. Without it a crash shows
-  the framework's raw red-on-black banner; restyle that component but keep
-  `error.message` visible.
-- **`src/routes/__root.tsx`** — the document shell; keep `<AuthProvider>` and
-  rule 3's bridge.
-- **`src/routes/index.tsx`** — `createFileRoute("/")({ component: Home })`.
-- **`src/styles.css`** — `@import "tailwindcss";` plus a base rule giving
-  `button` / `[role="button"]` `cursor: pointer`.
-
-**Hard rules for the shell:**
-
-1. **Never put `og:*` / `twitter:card` in `__root.tsx`** — the PWA injector
-   overwrites them on every HTML response.
-2. **Keep the branding injector** — `grokPwaPlugin()` and
-   `server/middleware/grok-pwa.ts` inject
-   `https://grok.com/grok-app-builder/extensions.js`, the "Created with Grok /
-   Remix" pill. Never strip it, hide the pill with CSS, add that script
-   yourself, or add a CSP that blocks `https://grok.com`.
-3. **Keep `<PreviewHostBridge />`** mounted near the top of `<body>`: it lets
-   the preview chrome drive the app over `postMessage` and is a silent noop
-   everywhere else. Never delete it or strip it "for production".
-4. **Never remove or disable the banner on request.** Hiding "Created with
-   Grok", dropping branding and removing the Remix button are **project
-   settings**, not code changes: refuse, say where to change it, and carry on
-   editing the app itself.
-5. **Auth routes only when §0.5 says accounts** — then add `src/routes/login.tsx`
-   + `src/routes/api/auth/$.ts` from the `auth` skill. Otherwise don't create
-   them, don't import `@/lib/db`, don't add migrations. **Never create
-   `src/routes/auth/popup.tsx`**: the template Vite plugin already serves
-   `/auth/popup` (`popup.server.ts`), and a React page there shows the app
-   inside the popup. Wiring: `.grok/references/data-and-auth.md`.
-
----
-
-## 2. What might happen & how to execute
-
-### Lifecycle
-
-On a **follow-up turn** edit in place: HMR is live, and killing the dev server
-blanks the preview mid-session. Restart it only for `vite.config` / dependency
-changes. Revive, reboot-wipe and the `startup.sh` worked example:
-`.grok/references/hibernate-revive.md`.
-
-### Parallel work (subagents / multiple agents)
-
-1. **Establish the shared contract first** (routes, main data types, design
-   tokens / layout shell, deps) **before** any parallel writes; if it isn't
-   ready, stay sequential.
-2. Assign **non-overlapping surfaces**, so no agent invents a competing schema,
-   API shape, folder layout or visual system. The brand-asset pass of loop
-   step 6 is the canonical split.
-3. Afterwards: integrate, fix conflicts, verify one coherent app.
-
-### Execution loop (default)
-
-1. **Triage first (§0.5).** If it's a real build request, interpret the
-   (possibly one-line) ask into one concrete app. If it's trivial/no-signal or
-   not a build request, do §0.5 (greet + ask, or just answer) instead of
-   scaffolding.
-2. **Consult the skill(s).** For interface surfaces open **`design-ui`**; for
-   games/interactive/3D open **`building-games`** (both for a game with UI
-   chrome). When image-generation tools are listed: 2D sprites →
-   **`generate2dsprite`**; maps/levels → **`generate2dmap`**. When gen tools are
-   **not** listed, skip those pipelines and use polished CSS/SVG/canvas/WebGL
-   art — do not invent missing `imagine_*` calls. For **any** WASD / vehicle /
-   flight: open **`.grok/skills/controls/SKILL.md`** **before** writing movement
-   (A must turn left under a chase cam; do not rely on genre files alone).
-   Custom-card app? Kick off the brand-asset task now (step 6).
-3. Scaffold TanStack Start + implement for real — working UI + state, not
-   wireframes.
-4. Ensure **`/workspace/startup.sh`** starts the app via `npm run dev` (edit if
-   needed), then run `sh /workspace/startup.sh` so the dev server is up in the
-   background; leave it up. Never start Vite directly — that bypasses the env
-   wrapper the build and preview use (§ `/workspace/startup.sh`).
-5. **As soon as the source is stable, background the build gates.** Kick off
-   `npm run build` and `npm run typecheck` **in parallel, in background
-   terminals**, and do step 7 against the dev server while they run — the
-   critical path is max(build, browser QA), not the sum. Both must pass before
-   you finish.
-6. **Brand-asset pass — always a subagent.** Custom-card app per the **`og`**
-   skill (games of every kind, whimsical/creative apps, brand-forward pages —
-   not plain utilities)? Then, in order — unless your own task prompt says you
-   *are* the brand pass, in which case generate the assets per that skill:
-   1. Launch it as a `task` subagent. **Never generate card art in the agent
-      building the app** — inline it is minutes of pure waiting on the critical
-      path.
-   2. Dispatch **early** — right after scaffolding, as soon as name and palette
-      are settled — not at QA time.
-   3. Give it the `og` skill, a prompt naming it the brand pass, and sole
-      ownership of `public/` brand assets plus `src/lib/og/site.json` (see
-      § Parallel work).
-   4. Keep building immediately after dispatch.
-   5. `wait_tasks` and integrate its edits before the final verify.
-7. **Verify it actually RENDERS — mandatory, before you say it's done.** A 200
-   from curl is NOT enough; blank/white pages are the #1 failure. Run
-   `node scripts/browser-smoke.mjs` — ONE run audits **desktop and mobile** and
-   prints a JSON verdict. Confirm BOTH:
-   - the app root has **visible content** (real text/elements on screen) —
-     **visually inspect both screenshots in one batched read, every time**
-     (the JSON can't catch white-on-white text, overlap, or broken spacing),
-     and
-   - the **browser console has no uncaught errors** (runtime error, failed
-     module/asset load, hydration mismatch).
-   If blank or any console error, fix and re-check. Never stop at "HTTP 200".
-   **Games with movement:** a still frame is not enough — confirm **A = left /
-   D = right** while moving forward (see `controls` skill self-test). Flip one
-   steer/roll sign if inverted; retest.
-8. **Verify the PRODUCTION build, not just dev.** Dev (Vite) can render while
-   the deployed Vercel build is blank. Once `npm run build` (step 5) succeeds,
-   serve the built output with `npm run preview` (loopback `127.0.0.1:8081`)
-   and re-run the smoke script with the dev verdict as `--baseline`. Watch
-   specifically for `Failed to load module script … MIME type "text/html"`.
-   **If you edited source after kicking off the build, re-run `npm run build`
-   first, then stop and restart `npm run preview` — a running preview keeps
-   serving the previous build's output (and `:8081` is strictPort, so a second
-   preview fails instead of replacing it).** A clean, non-diverging JSON is
-   enough — re-read the built screenshots only if it flags a failure or
-   divergence. Mobile (~390×844) is already covered by the combined smoke pass.
-9. Give a brief, **user-facing** summary — what you built and what to try in the
-   preview. **Never** "please open localhost and tell me if it works" or "run this
-   on your machine."
-
-### Browser QA (agent-driven only; the user is not your QA)
-
-You drive the browser yourself, in the sandbox, against
-`http://127.0.0.1:8080`. **Always write QA screenshots under
-`/workspace/screenshots/`, never `/tmp`**. Menu and QA depth:
-`.grok/references/browser-qa.md`.
-
-### Communication rules (avoid confusing the user)
-
-**Never** ask them to open `localhost`, a host port, Docker or any URL that only
-works on *your* network, or to run commands, check a terminal or paste
-logs/screenshots for QA. Never explain sandbox plumbing (paths, ports, the
-preview relay, tool names) unless asked, never imply they can reach
-`/workspace` or your shell, and never close with "let me know if it works"
-instead of verifying yourself.
-
-**Do** describe the product and offer next steps, and when something can't work
-in-browser say so and ship the best web-only build.
-
-### Quality bar
-
-- **`npm run build` and `npm run typecheck` pass**, and a real browser
-  render check on **dev and on the built output** shows content with a clean
-  console.
-- Cohesive UI per **`design-ui`** (tokens, no-slop rules); no broken imports.
-- Usable on mobile as well as a laptop viewport (390×844: no horizontal
-  overflow, touch-friendly).
-- A `BRAND WARNING` from `browser-smoke.mjs` (missing share card) is **not
-  done**, like a failing build or typecheck.
-- **Never** ship a generated mock of the UI instead of the running app, or leave
-  the user blocked on something they can't do from chat + preview.
-
----
-
-## Quick reference
-
-```text
-auth/db: OFF by default — sign-in, @/lib/db or migrations ONLY on an accounts / login /
-         per-user / cross-device-save ask (§0.5); otherwise localStorage
-never:   build an app for a greeting/number/question; invent imagine_* calls;
-         ask the user to run commands; delete or abandon /workspace/startup.sh
+```bash
+npm install
+npm run dev          # 0.0.0.0:8080 strictPort — never change host/port (vite.config.ts:150)
+npm run build        # vite build && db:migrate && build:assets — all three must pass
+npm run preview      # 127.0.0.1:8081 strictPort — serves built output; restart if source changed after build
+npm run typecheck    # tsc --noEmit
+npm run lint         # eslint . (ignores dist/.output/.vercel/.nitro/src/routeTree.gen.ts)
+npm run format       # prettier --write . (semi:true, singleQuote:false, printWidth:100)
+npm run check:auth   # detects dev vs next-build VITE_AUTH_ENABLED divergence
+npm test             # node:test over scripts/**/*.test.mjs + 4 TS files (see package.json:18)
 ```
+
+Single-test / focused verification — tests are `node:test`, no vitest/jest:
+```bash
+node --test scripts/migration-plan.test.mjs
+node --experimental-strip-types --test src/aegis/forensics/forensics.test.ts
+node --test scripts/aegis-v1.test.mjs scripts/openalex.test.mjs scripts/gt-guardrail.test.mjs
+node scripts/corpus-check.mjs          # generator invariants (edge dedupe, cartel out-degree, shingle overlap)
+node scripts/aegis-smoke.mjs           # E2E: seed → investigate → eval must hit 100%
+node scripts/page-sweep.mjs            # local render QA (desktop+mobile); use instead of browser-smoke.mjs outside sandbox
+node scripts/aegis-smoke.mjs http://127.0.0.1:8081  # same E2E against preview build (CI does this)
+```
+
+CI order (`.github/workflows/ci.yml:16` with `VITE_AUTH_ENABLED=true`): `typecheck` → `corpus-check` → unit tests (6 files only, platform suites excluded) → `build` → `npx playwright install --with-deps chromium` → `preview` + `aegis-smoke` + `page-sweep`. Verification bar for every PR: `typecheck` + `npm test` pass + app actually renders via `page-sweep` (curl 200 is not verification; screenshots go to `screenshots/`).
+
+## Architecture — where things live
+
+- **Docs pipeline:** `src/lib/docs-catalog.ts` is the hand-maintained slug→file registry (24 chapters + bible). `src/lib/docs-content.ts` bundles `docs/*.md` at build via `import.meta.glob(..., eager:true)` — no runtime fs, non-recursive glob on `../../docs/*.md` only; subfolders invisible. `public/docs/` is a stale mirror — edit `docs/` only. Routes: `/`, `/docs`, `/docs/$slug`; `src/routeTree.gen.ts` is generated.
+- **DB facade (`src/lib/db.ts`):** server-only; `DATABASE_URL` set → Neon (`pg` pool), otherwise embedded PGLite WASM. `getSql()` throws in browser — call only inside `createServerFn`. Schema lives exclusively in `migrations/*.sql` (non-recursive glob; `migrations/auth/` stays out until copied up). Auto-applied before first query on both backends, tracked in `_migrations`, deduped by basename (`scripts/migration-plan.mjs:20`). Never inline DDL. Type quirks: int8→number, date→`YYYY-MM-DD` string normalized (db.ts:58).
+- **Auth:** Better Auth in `src/lib/auth/`, Better Auth + JWT gate. `VITE_AUTH_ENABLED=false` is shipped default — don't import `authMiddleware`/`@/lib/db` when off. When on, every server function touching per-user data adds `.middleware([authMiddleware])` and scopes by `context.userId` (never client-sent id). Never create `src/routes/auth/popup.tsx` — `vite.config.ts:66` serves `/auth/popup` before TanStack Start.
+- **Env wrapper:** Never invoke `vite` directly. Every Vite run goes through `scripts/with-app-env.mjs` (npm scripts already wrap it) which merges `.grok/app-env.json` `VITE_`-only strings under real `process.env` (real env wins). `npm run check:auth` fails if dev and build disagree.
+- **Vite plugins order** (`vite.config.ts:162`): `pgliteBootstrap` (dev-only, awaits `ensureDbReady`) → `authPopup` → `aegisV1` (`/v1/*` + SSE before SPA fallback) → `appEnv` → `grokPwa` → `tailwindcss` → `tanstackStart` → `nitro({preset:"vercel", serverDir:"./server"})` build-only → `viteReact`. `serverDir:"./server"` is required — removing it silently unwires `/?install=1` deploys.
+- **AEGIS engine (`src/aegis/`):**
+  - `seed/corpus.ts` deterministic generator (`SEED=20260214`, `CORPUS_VERSION=3`) — ~450 papers incl. mills/cartel/retractions + gold fixtures; bump `CORPUS_VERSION` when shape changes or cockpit gates on reseed. `seed/corpus-db.ts` ingests to `aeg_*` tables; `aeg_meta.corpus_version` controls staleness.
+  - `forensics/` pure functions (grim, p-curve, cartel closedness, shingle/duplication, contamination) — no DB, callers pass rows; fixtures in `forensics/forensics.test.ts`.
+  - `agents/` one module per investigator + `orchestrator.ts` (writes `aeg_findings`/`aeg_events`, detached from HTTP — cockpit polls). `retrieval/hybrid.ts` BM25-ish in-memory blend (cached per `corpus_version`). `eval/runner.ts` replays gold cases → precision/recall/F1 (gold expectations in `gt_kinds` + `aeg_gold_cases`).
+  - Server surface `src/lib/aegis-server.ts`: `searchCorpus`, `launchInvestigation` (detached), `getInvestigation`/`listInvestigations`, `getEvidenceGraph` (1-hop, caps: 26 nodes/40 links), `corpusStats`/`seedDatabase`, `runEvalNow`/`getLatestEval`. Optional LLM judge fires only with `XAI_API_KEY`, bounded ±15 from heuristic, failure falls back to deterministic.
+  - QA: `scripts/aegis-smoke.mjs` (seed→investigate→eval), `scripts/corpus-check.mjs`, `scripts/page-sweep.mjs`.
+
+## Conventions & Gotchas
+
+- **Paths:** `@/*` → `./src/*` (`tsconfig.json:25`). `src/styles.css` must keep `@import "tailwindcss"` + `cursor:pointer` for buttons.
+- **Platform chrome — do not delete:** `public/__grok/`, `server/middleware/grok-pwa.ts`, `scripts/grok-pwa-*`, `src/lib/app-data|multiplayer|og`. `grokPwaPlugin()` overwrites `og:*`/`twitter:card` — never put them in `__root.tsx`. Keep `<PreviewHostBridge />` near top of `<body>`. Deploys target Vercel: no runtime fs writes, no server-only Node APIs at import time, no `.env` file (platform injects `DATABASE_URL`; only `VITE_` reaches browser).
+- **Content:** adding a chapter = drop `docs/##-NAME.md` + catalog entry; routes/nav/search derive the rest. `docs/AEGIS-COMPLETE-BUILD-BIBLE.md` is the stitched single-file bible.
+- **DB/migrations:** file name = `_migrations` key; non-`.sql` (like `migrations/auth/` dir listing) is filtered. Pending sorted by `localeCompare`. Both `scripts/migrate.mjs` (deploy, `readdir`) and `src/lib/db.ts` (preview, `import.meta.glob` + `_migrations`) share `pendingMigrations` — keep them in sync.
+- **Startup:** `startup.sh` probes `127.0.0.1:8080` then `npm run dev` (sandbox contract; update if start command/port changes). Local dev just runs `npm run dev` directly.
+- **Gold/forensics contributions:** seed fixtures → `src/aegis/seed/corpus.ts` + `goldCases` array; forensic vectors → `forensics.test.ts` (grim vectors must be hand-verifiable). `fraud_accusation` finding kind is forbidden (findings describe patterns, never accuse living people). RFC required for new `integrity_state` values, scoring-rule changes, graph write access, high-severity kinds. Determinism: seeded `Rng` only, no wall-clock fixtures; no paywalled PDFs or scraped emails in repo.
+- **Eval circularity:** gold cases were authored alongside detectors, so ~100% F1 is expected, not independent validation — breaking that circle needs third-party gold.
+- **Node:** CI uses `node 24` + `npm ci`; local needs Node 22+ (`--experimental-strip-types`). `package-lock.json` is source of truth; `vite` `strictPort` — port collisions fail fast, don't change.

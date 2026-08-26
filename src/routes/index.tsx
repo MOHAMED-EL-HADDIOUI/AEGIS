@@ -11,7 +11,7 @@ function Home() {
   return (
     <div className="min-h-dvh bg-bg text-fg">
       <SiteHeader />
-      <main>
+      <main id="main">
         <section className="relative overflow-hidden border-b border-border">
           <div
             aria-hidden="true"

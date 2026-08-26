@@ -38,6 +38,12 @@ export const Route = createRootRoute({
       </head>
       <body className="bg-bg text-fg">
         <PreviewHostBridge />
+        <a
+          href="#main"
+          className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-[100] focus:bg-bg-elevated focus:px-4 focus:py-2 focus:text-sm focus:text-fg focus:ring-1 focus:ring-border"
+        >
+          Skip to content
+        </a>
         <AuthProvider>
           <Outlet />
         </AuthProvider>

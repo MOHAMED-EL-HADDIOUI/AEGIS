@@ -24,9 +24,10 @@ import {
   agentProvenanceTracer,
   agentRetractionScanner,
 } from "./roster";
-import type { DebatePoint, Finding, InvestigationPayload, JudgeMeta } from "../types";
+import type { AgentName, DebatePoint, Finding, InvestigationPayload, JudgeMeta } from "../types";
 import { verdictBand } from "../types";
-import { JUDGE_PROMPT_VERSION, inventionRate, judgeMetaOf, llmConfigured, runJudge } from "./llm";
+import { JUDGE_PROMPT_VERSION, inventionRate, judgeMetaOf, judgeModel, llmConfigured, runJudge } from "./llm";
+import { corpusVersionOf, markInvestigationFailed, newInvestigationId } from "../../lib/aegis-launch";
 
 const PACE_MS = 140;
 
@@ -167,6 +168,11 @@ export interface RunOptions {
 /**
  * Runs the whole investigation synchronously and returns the final payload.
  * Throws only on infrastructure failure; agent errors are traced, not fatal.
+ *
+ * From the moment an investigation row exists, such a failure can never leave
+ * a zombie `running` row behind: the pipeline marks it `failed` (best-effort)
+ * before rethrowing, so pollers, SSE consumers and the cockpit all see a real
+ * ending instead of a spinner that never stops.
  */
 export async function runInvestigation(
   targetType: "paper" | "model" | "dataset",
@@ -178,16 +184,44 @@ export async function runInvestigation(
   const meta = await resolveTarget(ctx0.sql, targetType, targetId);
   if (!meta) throw new Error(`Unknown ${targetType} '${targetId}'`);
 
-  // Reuse a pre-created row (cockpit launch) or insert our own (eval harness).
-  const invId = opts.invId ?? `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  // Reuse a pre-created row (cockpit/API launch) or insert our own (eval).
+  const invId = opts.invId ?? newInvestigationId();
+  try {
+    return await pipeline(ctx0.sql, {
+      targetType,
+      targetId,
+      meta,
+      invId,
+      paceMs,
+      ownsRow: !opts.invId,
+    });
+  } catch (err) {
+    await markInvestigationFailed(ctx0.sql, invId, err);
+    throw err;
+  }
+}
+
+interface PipelineArgs {
+  targetType: "paper" | "model" | "dataset";
+  targetId: string;
+  meta: TargetMeta;
+  invId: string;
+  paceMs: number;
+  /** true when WE insert the row (eval harness); launchers pre-create it */
+  ownsRow: boolean;
+}
+
+/** Everything after target resolution — the part that owns the row's fate. */
+async function pipeline(sql: Sql, args: PipelineArgs): Promise<InvestigationPayload> {
+  const { targetType, targetId, meta, invId, paceMs } = args;
   const startedMs = Date.now();
 
-  if (!opts.invId) {
-    await ctx0.sql.query(
+  if (args.ownsRow) {
+    await sql.query(
       `insert into aeg_investigations
          (id, target_type, target_id, target_label, corpus_version, status, started_ms)
        values ($1,$2,$3,$4,$5,'running',$6)`,
-      [invId, targetType, targetId, meta.label, await corpusVersion(ctx0.sql), startedMs],
+      [invId, targetType, targetId, meta.label, await corpusVersionOf(sql), startedMs],
     );
   }
 
@@ -204,16 +238,80 @@ export async function runInvestigation(
     ["contamination-scout", agentContaminationScout],
   ];
 
-  for (const [, run] of investigators) {
+  for (const [name, run] of investigators) {
     try {
       await run(ctx);
     } catch (err) {
-      await ctx.trace("ingestor", "done", "warn", `Agent failed: ${String(err)}`);
+      // Attribute the failure to the agent that actually failed.
+      await ctx.trace(name as AgentName, "done", "warn", `Agent failed: ${String(err)}`);
     }
     if (paceMs > 0) await sleep(paceMs);
   }
 
   // ── adversarial review ────────────────────────────────────────────────────
+  const review = await reviewPhase(ctx, paceMs);
+
+  const band = verdictBand(review.score);
+  const dissent = {
+    ...(review.red ? { red: review.red } : {}),
+    ...(review.blue ? { blue: review.blue } : {}),
+    ...(review.judgeMeta.mode === "llm" ? { judge: review.judgeMeta } : {}),
+  };
+  await ctx.trace("judge", "done", band.label === "Trustworthy" ? "ok" : "warn", `Verdict: ${review.score}/100 — ${band.label} (${review.judgeMeta.mode}).`);
+  if (paceMs > 0) await sleep(paceMs);
+
+  await ctx.trace("report", "start", "info", "Compiling dossier…");
+  const summary = summaryFor(meta, ctx.findings, review.score);
+  const finishedMs = Date.now();
+  await ctx.sql.query(
+    `update aeg_investigations set
+       status='complete', score=$2, verdict=$3, summary=$4,
+       trust=$5::jsonb, distrust=$6::jsonb, dissent=$7::jsonb, finished_ms=$8
+     where id=$1`,
+    [
+      invId, review.score, band.label, summary,
+      JSON.stringify(trustList(ctx.findings)),
+      JSON.stringify(distrustList(ctx.findings)),
+      JSON.stringify(dissent),
+      finishedMs,
+    ],
+  );
+  await ctx.trace("report", "done", "ok", `Dossier sealed (${ctx.findings.length} findings).`);
+
+  return {
+    id: invId,
+    targetType,
+    targetId,
+    targetLabel: meta.label,
+    status: "complete",
+    score: review.score,
+    verdict: band.label,
+    summary,
+    trust: trustList(ctx.findings),
+    distrust: distrustList(ctx.findings),
+    dissent,
+    judge: review.judgeMeta,
+    startedMs,
+    finishedMs,
+    findings: ctx.findings,
+    events: [],
+  };
+}
+
+interface ReviewOutcome {
+  score: number;
+  red: DebatePoint | null;
+  blue: DebatePoint | null;
+  judgeMeta: JudgeMeta;
+}
+
+/**
+ * Adversarial review: red/blue cross-examine the evidence, then the judge
+ * (deterministic floor, LLM-refined when a key is configured) settles the
+ * score. The trace order here is part of the product contract — the cockpit
+ * replays it live.
+ */
+async function reviewPhase(ctx: Ctx, paceMs: number): Promise<ReviewOutcome> {
   await ctx.trace("red-team", "start", "info", "Cross-examining the strongest evidence…");
   let score = scoreFromFindings(ctx.findings);
   const red = redTeamPoint(ctx.findings, score);
@@ -234,14 +332,20 @@ export async function runInvestigation(
   // fall back to exactly what's computed above.
   let redFinal = red;
   let blueFinal = blue;
-  let judgeMeta: JudgeMeta = { mode: "heuristic", inventionRate: null, citationsChecked: 0 };
+  let judgeMeta: JudgeMeta = {
+    mode: "heuristic",
+    inventionRate: null,
+    citationsChecked: 0,
+    promptVersion: null,
+    model: null,
+  };
 
   await ctx.trace("judge", "start", "info", "Weighing evidence into an integrity score…");
   if (llmConfigured()) {
     await ctx.trace("judge", "start", "info", `LLM judge deliberating (${JUDGE_PROMPT_VERSION}) — bounded to ±15 of the heuristic score.`);
     const verdict = await runJudge({
-      targetLabel: meta.label,
-      targetType: meta.type,
+      targetLabel: ctx.target.label,
+      targetType: ctx.target.type,
       heuristicScore: score,
       redLine: red?.line ?? null,
       blueLine: blue?.line ?? null,
@@ -258,7 +362,7 @@ export async function runInvestigation(
         ? ({ side: "blue", line: verdict.blueLine, strength: blue?.strength ?? 0.4 })
         : blue;
       const inv = inventionRate(ctx.findings.length, verdict.citations);
-      judgeMeta = judgeMetaOf("llm", inv);
+      judgeMeta = judgeMetaOf("llm", inv, { promptVersion: JUDGE_PROMPT_VERSION, model: judgeModel() });
       await ctx.trace(
         "judge", "finding",
         inv.invented > 0 ? "warn" : "info",
@@ -273,57 +377,6 @@ export async function runInvestigation(
       await ctx.trace("judge", "done", "warn", "LLM judge unavailable or unparseable — deterministic scoring retained.");
     }
   }
-  const band = verdictBand(score);
-  const dissent = {
-    ...(redFinal ? { red: redFinal } : {}),
-    ...(blueFinal ? { blue: blueFinal } : {}),
-    ...(judgeMeta.mode === "llm" ? { judge: judgeMeta } : {}),
-  };
-  await ctx.trace("judge", "done", band.label === "Trustworthy" ? "ok" : "warn", `Verdict: ${score}/100 — ${band.label} (${judgeMeta.mode}).`);
-  if (paceMs > 0) await sleep(paceMs);
 
-  await ctx.trace("report", "start", "info", "Compiling dossier…");
-  const summary = summaryFor(meta, ctx.findings, score);
-  const finishedMs = Date.now();
-  await ctx.sql.query(
-    `update aeg_investigations set
-       status='complete', score=$2, verdict=$3, summary=$4,
-       trust=$5::jsonb, distrust=$6::jsonb, dissent=$7::jsonb, finished_ms=$8
-     where id=$1`,
-    [
-      invId, score, band.label, summary,
-      JSON.stringify(trustList(ctx.findings)),
-      JSON.stringify(distrustList(ctx.findings)),
-      JSON.stringify(dissent),
-      finishedMs,
-    ],
-  );
-  await ctx.trace("report", "done", "ok", `Dossier sealed (${ctx.findings.length} findings).`);
-
-  return {
-    id: invId,
-    targetType,
-    targetId,
-    targetLabel: meta.label,
-    status: "complete",
-    score,
-    verdict: band.label,
-    summary,
-    trust: trustList(ctx.findings),
-    distrust: distrustList(ctx.findings),
-    dissent,
-    judge: judgeMeta,
-    startedMs,
-    finishedMs,
-    findings: ctx.findings,
-    events: [],
-  };
-}
-
-async function corpusVersion(sql: Sql): Promise<number> {
-  const rows = await sql.query<{ value: unknown }>(
-    "select value from aeg_meta where key='corpus_version'",
-  );
-  const n = Number(rows[0]?.value);
-  return Number.isFinite(n) ? n : 0;
+  return { score, red: redFinal, blue: blueFinal, judgeMeta };
 }

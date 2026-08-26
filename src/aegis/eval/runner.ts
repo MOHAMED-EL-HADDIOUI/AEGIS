@@ -35,6 +35,10 @@ export interface AgentMetric {
   tp: number;
   fp: number;
   fn: number;
+  /** Share of this agent's negative findings that were NOT expected — on
+   *  clean controls every finding is an FP, so this is the over-flagging
+   *  dial the precision column can hide. */
+  fpRate: number;
   precision: number;
   recall: number;
   f1: number;
@@ -163,6 +167,7 @@ export async function runEval(): Promise<EvalReport> {
     return {
       agent,
       tp: b.tp, fp: b.fp, fn: b.fn,
+      fpRate: round3(b.tp + b.fp > 0 ? b.fp / (b.tp + b.fp) : 0),
       precision: round3(p.precision),
       recall: round3(p.recall),
       f1: round3(p.precision + p.recall > 0 ? (2 * p.precision * p.recall) / (p.precision + p.recall) : 0),

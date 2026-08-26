@@ -68,6 +68,7 @@ test("POST /v1/cases creates a case and detaches the pipeline", async () => {
   const sql = stubSql([
     { match: "select title as label", rows: [{ label: "A Study" }] },
     { match: "corpus_version", rows: [{ value: 3 }] },
+    { match: "status='running'", rows: [{ n: "0" }] },
     { match: "insert into aeg_investigations", rows: [] },
   ]);
   const runArgs = [];
@@ -151,4 +152,77 @@ test("Last-Event-ID header resumes the cursor past replayed frames", async () =>
   );
   await res.text();
   assert.equal(seqQueryParams[1], 42);
+});
+
+// ── abuse limits (kept last: the bearer test mutates process.env) ──────────
+
+test("POST /v1/cases honors an optional bearer token", async () => {
+  process.env.AEGIS_V1_TOKEN = "s3cret";
+  try {
+    const opts = { sql: stubSql([{ match: "select title as label", rows: [] }]) };
+    const denied = await handleV1Request(
+      new Request(`${BASE}/v1/cases`, { method: "POST", body: "{}" }),
+      opts,
+    );
+    assert.equal(denied.status, 401);
+    const wrong = await handleV1Request(
+      new Request(`${BASE}/v1/cases`, {
+        method: "POST",
+        headers: { authorization: "Bearer nope" },
+        body: "{}",
+      }),
+      opts,
+    );
+    assert.equal(wrong.status, 401);
+    // Correct token passes the gate (then 404s on the unknown target).
+    const ok = await handleV1Request(
+      new Request(`${BASE}/v1/cases`, {
+        method: "POST",
+        headers: { authorization: "Bearer s3cret" },
+        body: JSON.stringify({ targetType: "paper", targetId: "pap_ghost" }),
+      }),
+      opts,
+    );
+    assert.equal(ok.status, 404);
+  } finally {
+    delete process.env.AEGIS_V1_TOKEN;
+  }
+});
+
+test("POST /v1/cases refuses when the concurrency ceiling is reached", async () => {
+  const res = await handleV1Request(
+    new Request(`${BASE}/v1/cases`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetType: "paper", targetId: "pap_1" }),
+    }),
+    {
+      sql: stubSql([
+        { match: "select title as label", rows: [{ label: "A Study" }] },
+        { match: "status='running'", rows: [{ n: "5" }] },
+      ]),
+    },
+  );
+  assert.equal(res.status, 503);
+  assert.ok(Number(res.headers.get("retry-after")) > 0);
+});
+
+test("POST /v1/cases is rate limited per client IP after the burst", async () => {
+  const sql = stubSql([{ match: "select title as label", rows: [] }]);
+  let sawLimited = false;
+  for (let i = 0; i < 16 && !sawLimited; i += 1) {
+    const res = await handleV1Request(
+      new Request(`${BASE}/v1/cases`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.9" },
+        body: JSON.stringify({ targetType: "paper", targetId: "pap_ghost" }),
+      }),
+      { sql },
+    );
+    if (res.status === 429) {
+      sawLimited = true;
+      assert.ok(Number(res.headers.get("retry-after")) >= 1);
+    }
+  }
+  assert.ok(sawLimited, "expected at least one 429 within the burst");
 });

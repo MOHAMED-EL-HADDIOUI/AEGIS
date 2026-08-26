@@ -76,6 +76,10 @@ export interface JudgeMeta {
   /** Share of judge citations pointing at nonexistent evidence (hallucination). */
   inventionRate: number | null;
   citationsChecked: number;
+  /** Prompt contract behind an LLM verdict (heuristic runs: null). */
+  promptVersion: string | null;
+  /** Model that produced an LLM verdict (heuristic runs: null). */
+  model: string | null;
 }
 
 export interface InvestigationPayload {
@@ -83,7 +87,7 @@ export interface InvestigationPayload {
   targetType: TargetType;
   targetId: string;
   targetLabel: string;
-  status: "running" | "complete";
+  status: "running" | "complete" | "failed";
   score: number;
   verdict: string;
   summary: string;

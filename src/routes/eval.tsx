@@ -33,7 +33,7 @@ function EvalPage() {
   return (
     <div className="min-h-dvh bg-bg text-fg">
       <SiteHeader />
-      <main className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
+      <main id="main" className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
         <Link
           to="/cockpit"
           className="inline-flex items-center gap-1.5 text-sm text-fg-muted hover:text-fg"
@@ -113,6 +113,12 @@ function EvalPage() {
                     <th className="px-3 py-2.5 font-medium">TP</th>
                     <th className="px-3 py-2.5 font-medium">FP</th>
                     <th className="px-3 py-2.5 font-medium">FN</th>
+                    <th
+                      className="px-3 py-2.5 font-medium"
+                      title="Share of this agent's findings that were false alarms — on clean controls every finding counts"
+                    >
+                      FP rate
+                    </th>
                     <th className="px-3 py-2.5 font-medium">Precision</th>
                     <th className="px-3 py-2.5 font-medium">Recall</th>
                     <th className="px-3 py-2.5 font-medium">F1</th>
@@ -127,6 +133,9 @@ function EvalPage() {
                       <td className="px-3 py-2">{a.tp}</td>
                       <td className="px-3 py-2 text-[#D97B3F]">{a.fp > 0 ? a.fp : ""}</td>
                       <td className="px-3 py-2 text-[#E05D5D]">{a.fn > 0 ? a.fn : ""}</td>
+                      <td className="px-3 py-2">
+                        {a.fp + a.tp > 0 ? `${Math.round(a.fpRate * 100)}%` : ""}
+                      </td>
                       <td className="px-3 py-2">{a.precision.toFixed(2)}</td>
                       <td className="px-3 py-2">{a.recall.toFixed(2)}</td>
                       <td className="px-3 py-2 font-semibold">{a.f1.toFixed(2)}</td>
