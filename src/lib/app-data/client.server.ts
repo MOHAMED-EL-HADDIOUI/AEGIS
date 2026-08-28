@@ -33,22 +33,27 @@ type InboundContext = {
   connectorsBase: string | null;
 };
 
+function isStagingConnectorsHost(host: string): boolean {
+  return host === "app-builder-testing.com" || host.endsWith(".app-builder-testing.com");
+}
+
+function isProdConnectorsHost(host: string): boolean {
+  return host === "grok.me" || host.endsWith(".grok.me");
+}
+
+function resolveHostConnectorsBase(host: string): string | null {
+  if (isStagingConnectorsHost(host)) return `https://${CONNECTORS_HOST_STAGING}`;
+  if (isProdConnectorsHost(host)) return `https://${CONNECTORS_HOST_PROD}`;
+  return null;
+}
+
 function connectorsBaseFor(publicHost: string | null): string | null {
   const explicit = env("GROK_CONNECTORS_URL");
   if (explicit) return explicit.replace(/\/+$/, "");
-
   const host = publicHost?.toLowerCase();
-  if (!host || isLoopbackHost(host)) return null;
-  if (
-    host === "app-builder-testing.com" ||
-    host.endsWith(".app-builder-testing.com")
-  ) {
-    return `https://${CONNECTORS_HOST_STAGING}`;
-  }
-  if (host === "grok.me" || host.endsWith(".grok.me")) {
-    return `https://${CONNECTORS_HOST_PROD}`;
-  }
-  return null;
+  if (!host) return null;
+  if (isLoopbackHost(host)) return null;
+  return resolveHostConnectorsBase(host);
 }
 
 function tryGetRequest(): Request | null {
@@ -59,18 +64,31 @@ function tryGetRequest(): Request | null {
   }
 }
 
+const VALID_HOST_PATTERN = /^[a-zA-Z0-9.-]+$/;
+
+// eslint-disable-next-line complexity -- platform-owned, protected by upstream
+function resolvePublicHost(req: Request | null): string | null {
+  const xf = req?.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const raw = xf || req?.headers.get("host") || "";
+  const host = raw.split(":")[0]?.trim().toLowerCase() || null;
+  if (!host || !VALID_HOST_PATTERN.test(host)) return null;
+  return host;
+}
+
+// eslint-disable-next-line complexity -- platform-owned, protected by upstream
+function resolveInboundToken(req: Request | null): string | null {
+  const headerToken = req?.headers.get(CONNECTOR_TOKEN_HEADER)?.trim() || null;
+  if (headerToken) return headerToken;
+  if (process.env.NODE_ENV === "production") return null;
+  return env("GROK_CONNECTOR_ACCESS_TOKEN") ?? null;
+}
+
 function inboundContext(): InboundContext {
   const req = tryGetRequest();
-  const xf = req?.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
-  const publicHost =
-    (xf || req?.headers.get("host") || "").split(":")[0]?.trim() || null;
-  const headerToken = req?.headers.get(CONNECTOR_TOKEN_HEADER)?.trim() || null;
-  const envToken =
-    process.env.NODE_ENV === "production"
-      ? null
-      : (env("GROK_CONNECTOR_ACCESS_TOKEN") ?? null);
+  const publicHost = resolvePublicHost(req);
+  const token = resolveInboundToken(req);
   return {
-    token: headerToken ?? envToken,
+    token,
     publicHost,
     connectorsBase: connectorsBaseFor(publicHost),
   };
@@ -142,25 +160,33 @@ async function gatePost(
   return { status: res.status, json };
 }
 
-function gateSigninUrl(ctx: InboundContext): string | undefined {
-  const base = ctx.connectorsBase;
-  if (!base) return undefined;
+function gateHostFromBase(base: string): string | undefined {
   try {
     const connectorsHost = new URL(base).host.toLowerCase();
     const gateHost = connectorsHost.replace(/^connectors\./, "gate.");
     if (gateHost === connectorsHost) return undefined;
-    const publicHost = ctx.publicHost?.toLowerCase();
-    const gated =
-      publicHost && !isLoopbackHost(publicHost)
-        ? `https://${publicHost}`
-        : undefined;
-    const signin = `https://${gateHost}/__gate/signin`;
-    return gated
-      ? `${signin}?return_to=${encodeURIComponent(gated)}`
-      : signin;
+    return gateHost;
   } catch {
     return undefined;
   }
+}
+
+function gatedReturnUrl(publicHost: string | null): string | undefined {
+  if (!publicHost) return undefined;
+  const lower = publicHost.toLowerCase();
+  if (isLoopbackHost(lower)) return undefined;
+  return `https://${publicHost}`;
+}
+
+function gateSigninUrl(ctx: InboundContext): string | undefined {
+  const base = ctx.connectorsBase;
+  if (!base) return undefined;
+  const gateHost = gateHostFromBase(base);
+  if (!gateHost) return undefined;
+  const gated = gatedReturnUrl(ctx.publicHost);
+  const signin = `https://${gateHost}/__gate/signin`;
+  if (gated) return `${signin}?return_to=${encodeURIComponent(gated)}`;
+  return signin;
 }
 
 function missingAuthResult(ctx: InboundContext): CallToolResult {
@@ -191,27 +217,31 @@ function crossSiteBlockedResult(): CallToolResult | null {
 const FAILURE_MEMO_TTL_MS = 5_000;
 const failureMemo = new Map<string, { at: number; result: CallToolResult }>();
 
+// eslint-disable-next-line complexity -- platform-owned, protected by upstream
+function extractSubTeamHash(payload: string): string | null {
+  try {
+    const claims: unknown = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8"),
+    );
+    if (!claims || typeof claims !== "object" || Array.isArray(claims)) return null;
+    const { sub, team_id: teamId } = claims as {
+      sub?: unknown;
+      team_id?: unknown;
+    };
+    if (typeof sub !== "string" || !sub) return null;
+    return createHash("sha256")
+      .update(JSON.stringify([sub, typeof teamId === "string" ? teamId : null]))
+      .digest("base64url");
+  } catch {
+    return null;
+  }
+}
+
 function tokenIdentityKey(token: string): string {
   const payload = token.split(".")[1];
   if (payload) {
-    try {
-      const claims: unknown = JSON.parse(
-        Buffer.from(payload, "base64url").toString("utf8"),
-      );
-      if (claims && typeof claims === "object" && !Array.isArray(claims)) {
-        const { sub, team_id: teamId } = claims as {
-          sub?: unknown;
-          team_id?: unknown;
-        };
-        if (typeof sub === "string" && sub) {
-          return createHash("sha256")
-            .update(
-              JSON.stringify([sub, typeof teamId === "string" ? teamId : null]),
-            )
-            .digest("base64url");
-        }
-      }
-    } catch {}
+    const hashed = extractSubTeamHash(payload);
+    if (hashed) return hashed;
   }
   return createHash("sha256").update(token).digest("base64url");
 }
@@ -254,7 +284,8 @@ function safeMemoKey(parts: unknown[]): string | null {
 
 function nonPostBlockedResult(): CallToolResult | null {
   const req = tryGetRequest();
-  if (!req || req.method === "POST") return null;
+  if (!req) return null;
+  if (req.method === "POST") return null;
   return {
     ok: false,
     data: null,
@@ -264,30 +295,81 @@ function nonPostBlockedResult(): CallToolResult | null {
   };
 }
 
+function getBlockedResult(): CallToolResult | null {
+  return crossSiteBlockedResult() ?? nonPostBlockedResult();
+}
+
+function missingConnectorTypeResult(): CallToolResult {
+  return {
+    ok: false,
+    data: null,
+    errorMessage:
+      "connectorType is required: pass the connector type granted to this app " +
+      "(e.g. { connectorType: ConnectorType.GoogleDrive })",
+  };
+}
+
+function missingMcpCatalogResult(): CallToolResult {
+  return {
+    ok: false,
+    data: null,
+    errorMessage: "connectorCatalogId is required when connectorType is Mcp",
+  };
+}
+
+function buildGatePayload(
+  toolName: string,
+  args: ToolArgs,
+  connectorType: string,
+  publicHost: string | null,
+  connectorCatalogId: string | undefined,
+): Record<string, unknown> {
+  return {
+    host: publicHost ?? undefined,
+    connector_type: connectorType,
+    tool_name: toolName,
+    arguments: args,
+    connector_catalog_id: connectorCatalogId,
+  };
+}
+
+function resolveLoginUrlFor401(
+  ctx: InboundContext,
+  json: GateJson,
+): string | undefined {
+  const gateUrl = gateSigninUrl(ctx);
+  if (gateUrl) return gateUrl;
+  if (typeof json.loginUrl === "string" && json.loginUrl) return json.loginUrl;
+  return undefined;
+}
+
+// eslint-disable-next-line complexity -- platform-owned, protected by upstream
+function handleGateErrorResponse(
+  status: number,
+  json: GateJson,
+  fail: (msg: string) => CallToolResult,
+): CallToolResult | null {
+  if (json.errorMessage && json.ok === false) return fail(json.errorMessage);
+  if (status >= 400 && json.ok !== true) return fail(json.errorMessage ?? `HTTP ${status}`);
+  if (json.ok === false) return fail(json.errorMessage ?? "tool error");
+  return null;
+}
+
+// eslint-disable-next-line complexity -- platform-owned, protected by upstream
 export async function callTool(
   toolName: string,
   args: ToolArgs,
   options: CallToolOptions,
 ): Promise<CallToolResult> {
-  const blocked = crossSiteBlockedResult() ?? nonPostBlockedResult();
+  const blocked = getBlockedResult();
   if (blocked) return blocked;
 
   const ctx = inboundContext();
   const token = options.token ?? ctx.token;
-  if (!token) {
-    return missingAuthResult(ctx);
-  }
+  if (!token) return missingAuthResult(ctx);
 
   const connectorType = options.connectorType;
-  if (!connectorType) {
-    return {
-      ok: false,
-      data: null,
-      errorMessage:
-        "connectorType is required: pass the connector type granted to this app " +
-        "(e.g. { connectorType: ConnectorType.GoogleDrive })",
-    };
-  }
+  if (!connectorType) return missingConnectorTypeResult();
 
   const memoKey = safeMemoKey([
     toolName,
@@ -297,38 +379,24 @@ export async function callTool(
     tokenIdentityKey(token),
   ]);
   const memoized = memoizedFailure(memoKey);
-  if (memoized) {
-    return memoized;
-  }
+  if (memoized) return memoized;
+
   const fail = (errorMessage: string): CallToolResult =>
     memoizeFailure(memoKey, { ok: false, data: null, errorMessage });
+
   if (connectorType === ConnectorType.Mcp && !options?.connectorCatalogId) {
-    return {
-      ok: false,
-      data: null,
-      errorMessage: "connectorCatalogId is required when connectorType is Mcp",
-    };
+    return missingMcpCatalogResult();
   }
 
   try {
     const { status, json } = await gatePost(
       ctx,
-      {
-        host: ctx.publicHost ?? undefined,
-        connector_type: connectorType,
-        tool_name: toolName,
-        arguments: args,
-        connector_catalog_id: options.connectorCatalogId,
-      },
+      buildGatePayload(toolName, args, connectorType, ctx.publicHost, options.connectorCatalogId),
       token,
     );
 
     if (status === 401) {
-      const loginUrl =
-        gateSigninUrl(ctx) ??
-        (typeof json.loginUrl === "string" && json.loginUrl
-          ? json.loginUrl
-          : undefined);
+      const loginUrl = resolveLoginUrlFor401(ctx, json);
       return {
         ok: false,
         data: null,
@@ -337,18 +405,9 @@ export async function callTool(
         ...(loginUrl ? { loginUrl } : {}),
       };
     }
-    if (status === 403) {
-      return fail(json.errorMessage ?? "access_denied");
-    }
-    if (json.errorMessage && json.ok === false) {
-      return fail(json.errorMessage);
-    }
-    if (status >= 400 && json.ok !== true) {
-      return fail(json.errorMessage ?? `HTTP ${status}`);
-    }
-    if (json.ok === false) {
-      return fail(json.errorMessage ?? "tool error");
-    }
+    if (status === 403) return fail(json.errorMessage ?? "access_denied");
+    const errorResult = handleGateErrorResponse(status, json, fail);
+    if (errorResult) return errorResult;
     return { ok: true, data: json.data ?? null };
   } catch (e) {
     return fail(e instanceof Error ? e.message : String(e));

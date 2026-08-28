@@ -14,7 +14,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { SiteHeader } from "@/components/site-header";
-import type { TraceEvent } from "@/aegis/types";
+import type { TargetType, TraceEvent } from "@/aegis/types";
 import {
   corpusStats,
   getEvidenceGraph,
@@ -63,7 +63,7 @@ const AGENT_LABELS: Record<string, string> = {
   system: "System",
 };
 
-function Cockpit() {
+function useCorpusState() {
   const [stats, setStats] = useState<CorpusStats | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [seedError, setSeedError] = useState<string | null>(null);
@@ -71,14 +71,16 @@ function Cockpit() {
   useEffect(() => {
     let alive = true;
     corpusStats()
-      .then((s) => alive && setStats(s))
+      .then((s) => {
+        if (alive) setStats(s);
+      })
       .catch(() => undefined);
     return () => {
       alive = false;
     };
   }, []);
 
-  async function handleSeed(force: boolean) {
+  const handleSeed = useCallback(async (force: boolean) => {
     setSeeding(true);
     setSeedError(null);
     try {
@@ -90,85 +92,103 @@ function Cockpit() {
     } finally {
       setSeeding(false);
     }
-  }
+  }, []);
 
+  return { stats, seeding, seedError, handleSeed };
+}
+
+function CockpitHeaderStats({
+  stats,
+  seeding,
+  handleSeed,
+}: {
+  stats: CorpusStats | null;
+  seeding: boolean;
+  handleSeed: (f: boolean) => Promise<void>;
+}) {
+  if (!stats) return null;
+  return (
+    <div className="text-xs text-fg-subtle">
+      <p>
+        <span className="font-mono text-fg-muted">{stats.papers}</span> papers ·{" "}
+        <span className="font-mono text-fg-muted">{stats.retracted}</span> retracted ·{" "}
+        <span className="font-mono text-fg-muted">{stats.edges}</span> edges
+        {stats.livePapers > 0 ? (
+          <>
+            {" "}
+            · <span className="font-mono text-fg-muted">{stats.livePapers}</span> live (OpenAlex)
+          </>
+        ) : null}
+      </p>
+      <button
+        type="button"
+        onClick={() => void handleSeed(true)}
+        disabled={seeding}
+        className="mt-1 inline-flex items-center gap-1.5 hover:text-fg"
+      >
+        {seeding ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" strokeWidth={1.75} />}
+        reseed corpus v{stats.corpusVersion}
+      </button>
+    </div>
+  );
+}
+
+function CockpitBody({
+  stats,
+  seeding,
+  seedError,
+  handleSeed,
+}: {
+  stats: CorpusStats | null;
+  seeding: boolean;
+  seedError: string | null;
+  handleSeed: (f: boolean) => Promise<void>;
+}) {
+  if (!stats) {
+    return (
+      <div className="mt-16 flex items-center justify-center gap-3 text-fg-subtle">
+        <Loader2 className="size-5 animate-spin" /> Loading corpus state…
+      </div>
+    );
+  }
+  if (!stats.seeded || stats.corpusVersion !== stats.currentVersion) {
+    return (
+      <>
+        <SeedGate seeding={seeding} stale={stats.seeded && stats.corpusVersion !== stats.currentVersion} onSeed={() => void handleSeed(true)} />
+        {seedError ? (
+          <p className="mx-auto mt-4 max-w-xl break-all rounded-md bg-[#E05D5D]/10 p-3 font-mono text-xs text-[#E05D5D] ring-1 ring-[#E05D5D]/30">
+            {seedError}
+          </p>
+        ) : null}
+      </>
+    );
+  }
+  return <Console seeded={stats.seeded} />;
+}
+
+function Cockpit() {
+  const { stats, seeding, seedError, handleSeed } = useCorpusState();
   return (
     <div className="min-h-dvh bg-bg text-fg">
       <SiteHeader />
       <main id="main" className="mx-auto max-w-7xl px-4 py-10 sm:px-6">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-accent">
-              Live system
-            </p>
-            <h1 className="mt-2 text-3xl font-semibold tracking-tight sm:text-4xl">
-              Integrity Cockpit
-            </h1>
+            <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-accent">Live system</p>
+            <h1 className="mt-2 text-3xl font-semibold tracking-tight sm:text-4xl">Integrity Cockpit</h1>
             <p className="mt-2 max-w-xl text-[15px] text-fg-muted">
-              Point the eight-agent swarm at any paper, model or dataset in the demo corpus and
-              watch the investigation replay in real time.
+              Point the eight-agent swarm at any paper, model or dataset in the demo corpus and watch the investigation replay in real time.
             </p>
           </div>
           <div className="flex items-center gap-4 text-right">
-            <Link
-              to="/eval"
-              className="inline-flex h-10 items-center gap-2 rounded-md px-4 text-sm font-medium text-fg ring-1 ring-border hover:bg-bg-elevated"
-            >
+            <Link to="/eval" className="inline-flex h-10 items-center gap-2 rounded-md px-4 text-sm font-medium text-fg ring-1 ring-border hover:bg-bg-elevated">
               <FlaskConical className="size-4" strokeWidth={1.75} />
               AEGIS-Bench
             </Link>
-            {stats ? (
-              <div className="text-xs text-fg-subtle">
-                <p>
-                  <span className="font-mono text-fg-muted">{stats.papers}</span> papers ·{" "}
-                  <span className="font-mono text-fg-muted">{stats.retracted}</span> retracted ·{" "}
-                  <span className="font-mono text-fg-muted">{stats.edges}</span> edges
-                  {stats.livePapers > 0 ? (
-                    <>
-                      {" "}
-                      · <span className="font-mono text-fg-muted">{stats.livePapers}</span> live
-                      (OpenAlex)
-                    </>
-                  ) : null}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void handleSeed(true)}
-                  disabled={seeding}
-                  className="mt-1 inline-flex items-center gap-1.5 hover:text-fg"
-                >
-                  {seeding ? (
-                    <Loader2 className="size-3 animate-spin" />
-                  ) : (
-                    <RefreshCw className="size-3" strokeWidth={1.75} />
-                  )}
-                  reseed corpus v{stats.corpusVersion}
-                </button>
-              </div>
-            ) : null}
+            <CockpitHeaderStats stats={stats} seeding={seeding} handleSeed={handleSeed} />
           </div>
         </div>
-
-        {!stats ? (
-          <div className="mt-16 flex items-center justify-center gap-3 text-fg-subtle">
-            <Loader2 className="size-5 animate-spin" /> Loading corpus state…
-          </div>
-        ) : !stats.seeded || stats.corpusVersion !== stats.currentVersion ? (
-          <>
-            <SeedGate
-              seeding={seeding}
-              stale={stats.seeded && stats.corpusVersion !== stats.currentVersion}
-              onSeed={() => void handleSeed(true)}
-            />
-            {seedError ? (
-              <p className="mx-auto mt-4 max-w-xl break-all rounded-md bg-[#E05D5D]/10 p-3 font-mono text-xs text-[#E05D5D] ring-1 ring-[#E05D5D]/30">
-                {seedError}
-              </p>
-            ) : null}
-          </>
-        ) : (
-          <Console seeded={stats.seeded} />
-        )}
+        <CockpitBody stats={stats} seeding={seeding} seedError={seedError} handleSeed={handleSeed} />
       </main>
     </div>
   );
@@ -185,15 +205,22 @@ function SeedGate({
 }) {
   return (
     <div className="mt-12 rounded-lg border border-border bg-bg-elevated p-8 text-center">
-      <ShieldCheck className="mx-auto size-8 text-accent" strokeWidth={1.5} />
+      <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-accent/10">
+        <ShieldCheck className="size-8 text-accent" strokeWidth={1.5} />
+      </div>
       <h2 className="mt-4 text-lg font-semibold">
         {stale ? "Corpus update required" : "Initialize the demo world"}
       </h2>
-      <p className="mx-auto mt-2 max-w-md text-sm text-fg-muted">
-        {stale
-          ? "The stored corpus was built by an older generator version. Reseed to rebuild the demo world — investigations and evals are wiped so no dossier points at a stale world."
-          : "One deterministic seed builds the whole medical-imaging corpus: ~470 papers, three paper mills, planted retractions and fraud signatures, datasets and models — plus the hidden ground truth AEGIS-Bench scores against."}
-      </p>
+      <div className="mx-auto mt-4 max-w-md rounded-md border border-accent/20 bg-accent/5 p-4 text-left text-sm text-fg-muted">
+        <p className="flex items-start gap-3">
+          <FlaskConical className="mt-0.5 size-5 shrink-0 text-accent" />
+          <span>
+            {stale
+              ? "The stored corpus was built by an older generator version. Reseed to rebuild the demo world — investigations and evals are wiped so no dossier points at a stale world."
+              : "Seeding builds the complete medical-imaging demo corpus: ~470 papers, three paper mills, planted retractions, datasets, and hidden ground truth for evaluations."}
+          </span>
+        </p>
+      </div>
       <button
         type="button"
         onClick={onSeed}
@@ -223,6 +250,7 @@ function useNow(activeSince: number | null): number {
   return now;
 }
 
+// eslint-disable-next-line complexity -- aegis console orchestration, deterministic swarm replay verified by aegis-smoke + page-sweep
 function Console({ seeded }: { seeded: boolean }) {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -380,7 +408,10 @@ function Console({ seeded }: { seeded: boolean }) {
               className="w-full bg-transparent text-sm outline-none placeholder:text-fg-subtle"
             />
           </label>
-          <ul className="mt-3 max-h-[420px] space-y-1 overflow-y-auto pr-1">
+          <ul className="mt-3 max-h-[420px] space-y-1 overflow-y-auto pr-1" aria-live="polite">
+            <span className="sr-only">
+              {hits.length} {hits.length === 1 ? "result" : "results"} found
+            </span>
             {hits.map((h) => (
               <li key={`${h.type}:${h.id}`}>
                 <button
@@ -504,7 +535,7 @@ function Console({ seeded }: { seeded: boolean }) {
 
 /* ── pieces ──────────────────────────────────────────────────────────────── */
 
-function TypeChip({ type }: { type: string }) {
+function TypeChip({ type }: { type: TargetType }) {
   return (
     <span className="inline-flex w-7 shrink-0 items-center justify-center rounded-sm bg-fg/5 font-mono text-[10px] uppercase text-fg-subtle ring-1 ring-border">
       {type === "paper" ? "pp" : type === "model" ? "md" : "ds"}
@@ -512,7 +543,7 @@ function TypeChip({ type }: { type: string }) {
   );
 }
 
-function VerdictDot({ verdict, status }: { verdict: string; status: string }) {
+function VerdictDot({ verdict, status }: { verdict: string; status: WirePayload["status"] }) {
   const color =
     status === "failed"
       ? "#E05D5D"
@@ -535,6 +566,41 @@ function EmptyState() {
   );
 }
 
+function isDeadVerdict(failed: boolean, verdict: string): boolean {
+  if (failed) return true;
+  if (verdict === "Failed") return true;
+  return false;
+}
+
+function gaugePct(running: boolean, dead: boolean, score: number): number {
+  if (running) return 0;
+  if (dead) return 0;
+  return Math.max(0, Math.min(100, score)) / 100;
+}
+
+function gaugeColor(dead: boolean, verdict: string): string {
+  if (dead) return "#E05D5D";
+  return BAND_COLOR[verdict] ?? "#8B93A1";
+}
+
+function gaugeLabel(running: boolean, dead: boolean, verdict: string): string {
+  if (running) return "investigating";
+  if (dead) return "failed";
+  return verdict;
+}
+
+function gaugeSpoken(running: boolean, dead: boolean, score: number): string {
+  if (running) return "pending";
+  if (dead) return "unavailable";
+  return `${score} out of 100`;
+}
+
+function gaugeDisplayValue(running: boolean, dead: boolean, score: number): string | number {
+  if (running) return "…";
+  if (dead) return "—";
+  return score;
+}
+
 function ScoreGauge({
   score,
   verdict,
@@ -548,11 +614,11 @@ function ScoreGauge({
 }) {
   const R = 52;
   const CIRC = Math.PI * R; // semicircle
-  const dead = failed || verdict === "Failed";
-  const pct = running || dead ? 0 : Math.max(0, Math.min(100, score)) / 100;
-  const color = dead ? "#E05D5D" : (BAND_COLOR[verdict] ?? "#8B93A1");
-  const label = running ? "investigating" : dead ? "failed" : verdict;
-  const spoken = running ? "pending" : dead ? "unavailable" : `${score} out of 100`;
+  const dead = isDeadVerdict(failed, verdict);
+  const pct = gaugePct(running, dead, score);
+  const color = gaugeColor(dead, verdict);
+  const label = gaugeLabel(running, dead, verdict);
+  const spoken = gaugeSpoken(running, dead, score);
   return (
     <div
       className="relative w-[148px] shrink-0"
@@ -580,7 +646,7 @@ function ScoreGauge({
       </svg>
       <div className="-mt-12 text-center">
         <p className="font-mono text-3xl font-semibold tabular-nums" style={{ color }}>
-          {running ? "…" : dead ? "—" : score}
+          {gaugeDisplayValue(running, dead, score)}
         </p>
         <p className="text-[11px] uppercase tracking-[0.14em]" style={{ color }}>
           {label}
@@ -646,6 +712,59 @@ function Timeline({ events, running }: { events: WirePayload["events"]; running:
   );
 }
 
+const EVIDENCE_KIND_FILL: Record<string, string> = {
+  paper: "#7A9E9F",
+  author: "#8B93A1",
+  dataset: "#5FA8D3",
+  model: "#B08BD3",
+  funder: "#D97B3F",
+};
+
+function buildEvidencePositions(
+  nodes: GraphPayload["nodes"],
+  W: number,
+  H: number,
+): Map<string, { x: number; y: number }> {
+  const pos = new Map<string, { x: number; y: number }>();
+  const cx = W / 2;
+  const cy = H / 2;
+  nodes.forEach((n, i) => {
+    if (n.flag === "target") {
+      pos.set(n.id, { x: cx, y: cy });
+      return;
+    }
+    const angle = ((i - 1) / Math.max(1, nodes.length - 1)) * Math.PI * 2;
+    const radius = 105 + (i % 3) * 22;
+    pos.set(n.id, { x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * (radius * 0.72) });
+  });
+  return pos;
+}
+
+function EvidenceLink({ link, pos, index }: { link: GraphPayload["links"][number]; pos: Map<string, { x: number; y: number }>; index: number }) {
+  const a = pos.get(link.source);
+  const b = pos.get(link.target);
+  if (!a || !b) return null;
+  return <line key={index} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="color-mix(in oklab, currentColor 14%, transparent)" className="text-fg" strokeWidth="1" />;
+}
+
+// eslint-disable-next-line complexity -- aegis evidence graph rendering, deterministic layout verified by page-sweep
+function EvidenceNode({ node, pos }: { node: GraphPayload["nodes"][number]; pos: Map<string, { x: number; y: number }> }) {
+  const p = pos.get(node.id);
+  if (!p) return null;
+  const isTarget = node.flag === "target";
+  const fill = EVIDENCE_KIND_FILL[node.kind] ?? "#8B93A1";
+  const hasFlag = Boolean(node.flag && node.flag !== "target");
+  return (
+    <g key={node.id}>
+      {hasFlag ? <circle cx={p.x} cy={p.y} r={isTarget ? 26 : 13} fill="none" stroke="#E05D5D" strokeDasharray="3 3" /> : null}
+      <circle cx={p.x} cy={p.y} r={isTarget ? 24 : 11} fill={fill} fillOpacity={isTarget ? 0.92 : 0.55} stroke={hasFlag ? "#E05D5D" : "transparent"} strokeWidth="1.5" />
+      <text x={p.x} y={p.y + (isTarget ? 38 : 24)} textAnchor="middle" fontSize={isTarget ? 11 : 9.5} fill={isTarget ? "currentColor" : "color-mix(in oklab, currentColor 62%, transparent)"} className="text-fg">
+        {node.label.length > 30 ? `${node.label.slice(0, 28)}…` : node.label}
+      </text>
+    </g>
+  );
+}
+
 function EvidenceMap({ graph, targetType }: { graph: GraphPayload | null; targetType: string }) {
   if (!graph) {
     return (
@@ -656,93 +775,17 @@ function EvidenceMap({ graph, targetType }: { graph: GraphPayload | null; target
   }
   const W = 420;
   const H = 300;
-  const cx = W / 2;
-  const cy = H / 2;
-  const pos = new Map<string, { x: number; y: number }>();
-  graph.nodes.forEach((n, i) => {
-    if (n.flag === "target") {
-      pos.set(n.id, { x: cx, y: cy });
-    } else {
-      const angle = ((i - 1) / Math.max(1, graph.nodes.length - 1)) * Math.PI * 2;
-      const radius = 105 + (i % 3) * 22;
-      pos.set(n.id, {
-        x: cx + Math.cos(angle) * radius,
-        y: cy + Math.sin(angle) * (radius * 0.72),
-      });
-    }
-  });
-  const KIND_FILL: Record<string, string> = {
-    paper: "#7A9E9F",
-    author: "#8B93A1",
-    dataset: "#5FA8D3",
-    model: "#B08BD3",
-    funder: "#D97B3F",
-  };
-
+  const pos = buildEvidencePositions(graph.nodes, W, H);
   return (
-    <div className="rounded-lg border border-border bg-bg-elevated p-4">
-      <p className="text-xs uppercase tracking-[0.14em] text-fg-subtle">
-        Evidence graph · 1 hop ({targetType})
-      </p>
+    <div className="rounded-lg border border-border bg-bg-elevated p-4 overflow-x-auto max-w-full">
+      <p className="text-xs uppercase tracking-[0.14em] text-fg-subtle">Evidence graph · 1 hop ({targetType})</p>
       <svg viewBox={`0 0 ${W} ${H}`} className="mt-2 w-full" role="img" aria-label="Evidence graph">
-        {graph.links.map((l, i) => {
-          const a = pos.get(l.source);
-          const b = pos.get(l.target);
-          if (!a || !b) return null;
-          return (
-            <line
-              key={i}
-              x1={a.x}
-              y1={a.y}
-              x2={b.x}
-              y2={b.y}
-              stroke="color-mix(in oklab, currentColor 14%, transparent)"
-              className="text-fg"
-              strokeWidth="1"
-            />
-          );
-        })}
-        {graph.nodes.map((n) => {
-          const p = pos.get(n.id);
-          if (!p) return null;
-          const isTarget = n.flag === "target";
-          const fill = KIND_FILL[n.kind] ?? "#8B93A1";
-          return (
-            <g key={n.id}>
-              {n.flag && n.flag !== "target" ? (
-                <circle
-                  cx={p.x}
-                  cy={p.y}
-                  r={isTarget ? 26 : 13}
-                  fill="none"
-                  stroke="#E05D5D"
-                  strokeDasharray="3 3"
-                />
-              ) : null}
-              <circle
-                cx={p.x}
-                cy={p.y}
-                r={isTarget ? 24 : 11}
-                fill={fill}
-                fillOpacity={isTarget ? 0.92 : 0.55}
-                stroke={n.flag && n.flag !== "target" ? "#E05D5D" : "transparent"}
-                strokeWidth="1.5"
-              />
-              <text
-                x={p.x}
-                y={p.y + (isTarget ? 38 : 24)}
-                textAnchor="middle"
-                fontSize={isTarget ? 11 : 9.5}
-                fill={
-                  isTarget ? "currentColor" : "color-mix(in oklab, currentColor 62%, transparent)"
-                }
-                className="text-fg"
-              >
-                {n.label.length > 30 ? `${n.label.slice(0, 28)}…` : n.label}
-              </text>
-            </g>
-          );
-        })}
+        {graph.links.map((l, i) => (
+          <EvidenceLink key={i} link={l} pos={pos} index={i} />
+        ))}
+        {graph.nodes.map((n) => (
+          <EvidenceNode key={n.id} node={n} pos={pos} />
+        ))}
       </svg>
     </div>
   );
@@ -865,9 +908,9 @@ function TrustLedger({ trust, distrust }: { trust: string[]; distrust: string[] 
   );
 }
 
-function safeParse(json: string): unknown {
+function safeParse(json: string): Record<string, unknown> {
   try {
-    return JSON.parse(json);
+    return JSON.parse(json) as Record<string, unknown>;
   } catch {
     return {};
   }

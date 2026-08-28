@@ -1,6 +1,7 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import { AuthProvider } from "@/lib/auth/provider";
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
+import { AiAssistantWidget } from "@/components/ai-assistant";
 import appCss from "../styles.css?url";
 
 const APP_NAME = "AEGIS";
@@ -47,6 +48,7 @@ export const Route = createRootRoute({
         <AuthProvider>
           <Outlet />
         </AuthProvider>
+        <AiAssistantWidget />
         <Scripts />
       </body>
     </html>

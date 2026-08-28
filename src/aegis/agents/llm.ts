@@ -69,6 +69,13 @@ const SYSTEM_PROMPT =
   '{"adjustedScore":<int>,"rationale":"<=60 words","redLine":"strongest adverse point or null",' +
   '"blueLine":"strongest mitigation or null","citations":[<evidence numbers you actually used>]}';
 
+function sanitizeEvidenceText(text: string): string {
+  return text
+    .replace(/<\/evidence>/gi, "[evidence-tag-escaped]")
+    .replace(/<evidence[^>]*>/gi, "[evidence-tag-escaped]")
+    .slice(0, 2000);
+}
+
 function buildUserPrompt(input: JudgeInput): string {
   const lines: string[] = [
     `Target (${input.targetType}): ${input.targetLabel}`,
@@ -81,8 +88,8 @@ function buildUserPrompt(input: JudgeInput): string {
   ];
   input.evidence.forEach((e, i) => {
     lines.push(`<evidence index="${i}" id="${e.id}" agent="${e.agent}">`);
-    lines.push(`TITLE: ${e.title}`);
-    lines.push(e.detail);
+    lines.push(`TITLE: ${sanitizeEvidenceText(e.title)}`);
+    lines.push(sanitizeEvidenceText(e.detail));
     lines.push(`</evidence>`);
   });
   if (input.evidence.length === 0) lines.push("(no findings — corpus checks came back clean)");
@@ -101,15 +108,126 @@ export function clampScore(v: unknown, base: number): number {
 export function parseJudgeJson(raw: string): Record<string, unknown> | null {
   const start = raw.indexOf("{");
   const end = raw.lastIndexOf("}");
-  if (start === -1 || end <= start) return null;
+  if (start === -1) return null;
+  if (end <= start) return null;
   try {
     const parsed = JSON.parse(raw.slice(start, end + 1)) as unknown;
-    return typeof parsed === "object" && parsed !== null
-      ? (parsed as Record<string, unknown>)
-      : null;
+    if (typeof parsed !== "object") return null;
+    if (parsed === null) return null;
+    return parsed as Record<string, unknown>;
   } catch {
     return null;
   }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function isTransientStatus(status: number): boolean {
+  if (status === 429) return true;
+  if (status >= 500) return true;
+  return false;
+}
+
+function buildJudgeFetchBody(input: JudgeInput): string {
+  return JSON.stringify({
+    model: MODEL,
+    temperature: 0,
+    max_tokens: MAX_TOKENS,
+    messages: [
+      { role: "system", content: SYSTEM_PROMPT },
+      { role: "user", content: buildUserPrompt(input) },
+    ],
+  });
+}
+
+async function tryFetchJudgeOnce(input: JudgeInput): Promise<Response | null> {
+  try {
+    const r = await fetch("https://api.x.ai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${process.env.XAI_API_KEY}`,
+      },
+      body: buildJudgeFetchBody(input),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    return r;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchJudgeResponse(input: JudgeInput): Promise<Response | null> {
+  let res: Response | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) await delay(RETRY_DELAY_MS);
+    const attemptRes = await tryFetchJudgeOnce(input);
+    if (attemptRes === null) continue;
+    if (isTransientStatus(attemptRes.status)) continue;
+    res = attemptRes;
+    break;
+  }
+  return res;
+}
+
+function extractRawContent(body: {
+  choices?: Array<{ message?: { content?: string } }>;
+}): string {
+  const first = body.choices?.[0];
+  if (!first) return "";
+  const content = first.message?.content;
+  if (typeof content !== "string") return "";
+  return content;
+}
+
+async function extractParsedJudgeBody(res: Response): Promise<Record<string, unknown> | null> {
+  const body = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const raw = extractRawContent(body);
+  if (!raw) return null;
+  return parseJudgeJson(raw);
+}
+
+function normalizeJudgeCitations(v: unknown): number[] {
+  if (!Array.isArray(v)) return [];
+  return v.map((c) => Number(c)).filter((c) => Number.isInteger(c));
+}
+
+function normalizeRationale(v: unknown): string {
+  if (typeof v !== "string") return "";
+  return v.slice(0, 400);
+}
+
+function normalizeJudgeLine(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const trimmed = v.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, 300);
+}
+
+function buildJudgeOutput(
+  parsed: Record<string, unknown>,
+  input: JudgeInput,
+): JudgeOutput {
+  return {
+    adjustedScore: clampScore(parsed.adjustedScore, input.heuristicScore),
+    rationale: normalizeRationale(parsed.rationale),
+    redLine: normalizeJudgeLine(parsed.redLine),
+    blueLine: normalizeJudgeLine(parsed.blueLine),
+    citations: normalizeJudgeCitations(parsed.citations),
+  };
+}
+
+async function runJudgeInner(input: JudgeInput): Promise<JudgeOutput | null> {
+  const res = await fetchJudgeResponse(input);
+  if (!res) return null;
+  if (!res.ok) return null;
+  const parsed = await extractParsedJudgeBody(res);
+  if (!parsed) return null;
+  return buildJudgeOutput(parsed, input);
 }
 
 /**
@@ -119,62 +237,7 @@ export function parseJudgeJson(raw: string): Record<string, unknown> | null {
 export async function runJudge(input: JudgeInput): Promise<JudgeOutput | null> {
   if (!llmConfigured()) return null;
   try {
-    // Exactly one retry for transient failures (throttle, 5xx, network blip):
-    // the judge must never wedge the pipeline, but a lone hiccup shouldn't
-    // silently downgrade an investigation to heuristic-only scoring.
-    let res: Response | null = null;
-    for (let attempt = 0; attempt < 2 && !res; attempt += 1) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
-      try {
-        const r = await fetch("https://api.x.ai/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${process.env.XAI_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model: MODEL,
-            temperature: 0,
-            max_tokens: MAX_TOKENS,
-            messages: [
-              { role: "system", content: SYSTEM_PROMPT },
-              { role: "user", content: buildUserPrompt(input) },
-            ],
-          }),
-          signal: AbortSignal.timeout(TIMEOUT_MS),
-        });
-        if (r.status === 429 || r.status >= 500) continue; // transient — retry once
-        res = r;
-      } catch {
-        /* timeout / network — fall through to the single retry */
-      }
-    }
-    if (!res || !res.ok) return null;
-    const body = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const raw = body.choices?.[0]?.message?.content ?? "";
-    const parsed = parseJudgeJson(raw);
-    if (!parsed) return null;
-
-    const citations = Array.isArray(parsed.citations)
-      ? parsed.citations.map((c) => Number(c)).filter((c) => Number.isInteger(c))
-      : [];
-    const rationale = typeof parsed.rationale === "string" ? parsed.rationale.slice(0, 400) : "";
-
-    return {
-      adjustedScore: clampScore(parsed.adjustedScore, input.heuristicScore),
-      rationale,
-      redLine:
-        typeof parsed.redLine === "string" && parsed.redLine.trim()
-          ? parsed.redLine.trim().slice(0, 300)
-          : null,
-      blueLine:
-        typeof parsed.blueLine === "string" && parsed.blueLine.trim()
-          ? parsed.blueLine.trim().slice(0, 300)
-          : null,
-      citations,
-    };
+    return await runJudgeInner(input);
   } catch {
     return null;
   }

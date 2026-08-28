@@ -30,23 +30,29 @@ export class CrossSiteRequestError extends Error {
   }
 }
 
+function isAllowedFetchSite(site: string | null): boolean {
+  if (!site) return true;
+  if (site === "same-origin") return true;
+  if (site === "none") return true;
+  return false;
+}
+
+function isTopLevelGet(headers: Headers, method: string): boolean {
+  if (headers.get("sec-fetch-mode") !== "navigate") return false;
+  if (method !== "GET") return false;
+  const dest = headers.get("sec-fetch-dest");
+  if (dest === "object") return false;
+  if (dest === "embed") return false;
+  return true;
+}
+
 /** Throw `CrossSiteRequestError` for a scripted cross-site/sibling request. */
 export function assertSameSiteRequest(): void {
   const request = getRequest();
-  if (!request) return; // no request context (e.g. build) — nothing to guard
+  if (!request) return;
   const h = request.headers;
   const site = h.get("sec-fetch-site");
-  // Non-browser client (no header), the app's own origin, or a direct
-  // (address-bar/bookmark) load are all fine.
-  if (!site || site === "same-origin" || site === "none") return;
-  // A top-level GET navigation (e.g. the broker's OAuth callback redirect) is
-  // fine even when it's cross-site; scripted requests never set navigate mode.
-  const dest = h.get("sec-fetch-dest");
-  const isTopLevelGet =
-    h.get("sec-fetch-mode") === "navigate" &&
-    request.method === "GET" &&
-    dest !== "object" &&
-    dest !== "embed";
-  if (isTopLevelGet) return;
+  if (isAllowedFetchSite(site)) return;
+  if (isTopLevelGet(h, request.method)) return;
   throw new CrossSiteRequestError();
 }

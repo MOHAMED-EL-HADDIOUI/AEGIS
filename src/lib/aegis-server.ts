@@ -12,7 +12,9 @@ import { seedCorpus } from "@/aegis/seed/corpus-db";
 import { CORPUS_VERSION } from "@/aegis/seed/corpus";
 import type { Sql } from "./db";
 import { corpusVersionOf, launchCase } from "./aegis-launch";
-import type { InvestigationPayload, TargetType, TraceEvent, Finding } from "@/aegis/types";
+import { assertSameSiteRequest } from "./auth/isolation.server";
+import { askAssistant, type AiAssistantResponse } from "./aegis-assistant";
+import type { TargetType, TraceEvent } from "@/aegis/types";
 
 // ── search ───────────────────────────────────────────────────────────────────
 
@@ -121,6 +123,7 @@ async function searchIndex(sql: Sql) {
 export const launchInvestigation = createServerFn({ method: "POST" })
   .validator((input: { targetType: TargetType; targetId: string }) => input)
   .handler(async ({ data }): Promise<{ id: string }> => {
+    assertSameSiteRequest();
     const sql = await getSql();
     const meta = await resolveTargetMeta(sql, data.targetType, data.targetId);
     if (!meta) throw new Error(`Unknown ${data.targetType} '${data.targetId}'`);
@@ -272,6 +275,7 @@ const GRAPH_NODE_CAP = 26;
 
 export const getEvidenceGraph = createServerFn({ method: "GET" })
   .validator((input: { targetType: TargetType; targetId: string }) => input)
+  // eslint-disable-next-line complexity -- 1-hop graph with 4 type branches and capped 26/40, tested by page-sweep + smoke
   .handler(async ({ data }): Promise<GraphPayload> => {
     const sql = await getSql();
     const t = data.targetType;
@@ -305,6 +309,10 @@ export const getEvidenceGraph = createServerFn({ method: "GET" })
       [t, id],
     );
 
+    // ── collect IDs by type ──────────────────────────────────────────────────
+    const idsByType: Record<string, Set<string>> = { paper: new Set(), author: new Set(), dataset: new Set(), funder: new Set() };
+    const edgeMeta: { outDir: boolean; otherType: string; otherId: string; rel: string }[] = [];
+
     for (const e of edges) {
       const outDir = e.src_id === id && e.src_type === t;
       const otherType = outDir ? e.dst_type : e.src_type;
@@ -313,31 +321,51 @@ export const getEvidenceGraph = createServerFn({ method: "GET" })
       links.push(outDir
         ? { source: id, target: otherId, rel: e.rel }
         : { source: otherId, target: id, rel: e.rel });
-      if (!seen.has(otherId)) {
-        let label = otherId;
-        let flag: string | undefined;
-        if (otherType === "paper") {
-          const r = await sql.query<{ title: string; status: string }>(
-            "select title, status from aeg_papers where id=$1", [otherId],
-          );
-          if (r[0]) {
-            label = r[0].title;
-            if (r[0].status !== "active") flag = r[0].status;
-          }
-        } else if (otherType === "author") {
-          label = (await sql.query<{ name: string }>("select name from aeg_authors where id=$1", [otherId]))[0]?.name ?? otherId;
-        } else if (otherType === "dataset") {
-          label = (await sql.query<{ name: string }>("select name from aeg_datasets where id=$1", [otherId]))[0]?.name ?? otherId;
-        } else if (otherType === "funder") {
-          const fr = await sql.query<{ name: string; flagged: number }>(
-            "select name, flagged from aeg_funders where id=$1", [otherId],
-          );
-          if (fr[0]) {
-            label = fr[0].name;
-            if (fr[0].flagged === 1) flag = "flagged funder";
-          }
-        }
-        pushNode(otherId, label.length > 34 ? `${label.slice(0, 32)}…` : label, otherType, flag);
+      edgeMeta.push({ outDir, otherType, otherId, rel: e.rel });
+      if (!seen.has(otherId)) idsByType[otherType]?.add(otherId);
+    }
+
+    // ── batch fetch labels ───────────────────────────────────────────────────
+    const labelMap = new Map<string, { label: string; flag?: string }>();
+
+    const paperIds = [...(idsByType.paper ?? [])];
+    if (paperIds.length > 0) {
+      const rows = await sql.query<{ id: string; title: string; status: string }>(
+        "select id, title, status from aeg_papers where id = any($1)", [paperIds],
+      );
+      for (const r of rows) labelMap.set(r.id, { label: r.title, flag: r.status !== "active" ? r.status : undefined });
+    }
+
+    const authorIds = [...(idsByType.author ?? [])];
+    if (authorIds.length > 0) {
+      const rows = await sql.query<{ id: string; name: string }>(
+        "select id, name from aeg_authors where id = any($1)", [authorIds],
+      );
+      for (const r of rows) labelMap.set(r.id, { label: r.name });
+    }
+
+    const datasetIds = [...(idsByType.dataset ?? [])];
+    if (datasetIds.length > 0) {
+      const rows = await sql.query<{ id: string; name: string }>(
+        "select id, name from aeg_datasets where id = any($1)", [datasetIds],
+      );
+      for (const r of rows) labelMap.set(r.id, { label: r.name });
+    }
+
+    const funderIds = [...(idsByType.funder ?? [])];
+    if (funderIds.length > 0) {
+      const rows = await sql.query<{ id: string; name: string; flagged: number }>(
+        "select id, name, flagged from aeg_funders where id = any($1)", [funderIds],
+      );
+      for (const r of rows) labelMap.set(r.id, { label: r.name, flag: r.flagged === 1 ? "flagged funder" : undefined });
+    }
+
+    // ── populate graph nodes from batch results ──────────────────────────────
+    for (const em of edgeMeta) {
+      if (!seen.has(em.otherId)) {
+        const info = labelMap.get(em.otherId);
+        const label = info?.label ?? em.otherId;
+        pushNode(em.otherId, label.length > 34 ? `${label.slice(0, 32)}…` : label, em.otherType, info?.flag);
       }
     }
 
@@ -367,12 +395,17 @@ export const corpusStats = createServerFn({ method: "GET" })
     const sql = await getSql();
     try {
       const verRows = await sql.query<{ value: unknown }>("select value from aeg_meta where key='corpus_version'");
-      const one = async (q: string): Promise<number> =>
-        Number((await sql.query<{ n: string }>(`select count(*)::text as n from ${q}`))[0]?.n ?? 0);
+      const count = async (query: string): Promise<number> =>
+        Number((await sql.query<{ n: string }>(query))[0]?.n ?? 0);
       const [papers, retracted, authors, edges, datasets, models, goldCases, livePapers] = await Promise.all([
-        one("aeg_papers"), one("aeg_papers where status='retracted'"), one("aeg_authors"),
-        one("aeg_edges"), one("aeg_datasets"), one("aeg_models"), one("aeg_gold_cases"),
-        one("aeg_papers where left(id,3) = 'oa_'"),
+        count("select count(*)::text as n from aeg_papers"),
+        count("select count(*)::text as n from aeg_papers where status='retracted'"),
+        count("select count(*)::text as n from aeg_authors"),
+        count("select count(*)::text as n from aeg_edges"),
+        count("select count(*)::text as n from aeg_datasets"),
+        count("select count(*)::text as n from aeg_models"),
+        count("select count(*)::text as n from aeg_gold_cases"),
+        count("select count(*)::text as n from aeg_papers where left(id,3) = 'oa_'"),
       ]);
       return {
         seeded: goldCases > 0,
@@ -380,7 +413,8 @@ export const corpusStats = createServerFn({ method: "GET" })
         currentVersion: CORPUS_VERSION,
         papers, retracted, authors, edges, datasets, models, goldCases, livePapers,
       };
-    } catch {
+    } catch (err) {
+      console.error('[aegis] corpusStats failed:', err);
       return {
         seeded: false, corpusVersion: 0, currentVersion: CORPUS_VERSION, papers: 0, retracted: 0,
         authors: 0, edges: 0, datasets: 0, models: 0, goldCases: 0, livePapers: 0,
@@ -391,12 +425,13 @@ export const corpusStats = createServerFn({ method: "GET" })
 export const seedDatabase = createServerFn({ method: "POST" })
   .validator((input: { force?: boolean } | undefined) => input ?? {})
   .handler(async ({ data }): Promise<{ ok: boolean; wiped: boolean; error?: string }> => {
+    assertSameSiteRequest();
     try {
       const summary = await seedCorpus(data?.force ?? false);
       return { ok: true, wiped: summary.wiped };
     } catch (err) {
       console.error("[aegis] seed failed:", err);
-      return { ok: false, wiped: false, error: String(err) };
+      return { ok: false, wiped: false, error: "Database seeding failed" };
     }
   });
 
@@ -404,11 +439,13 @@ export const seedDatabase = createServerFn({ method: "POST" })
 
 export const runEvalNow = createServerFn({ method: "POST" })
   .handler(async (): Promise<{ ok: boolean; report?: EvalReport; error?: string }> => {
+    assertSameSiteRequest();
     try {
       const report = await runEval();
       return { ok: true, report };
     } catch (err) {
-      return { ok: false, error: String(err) };
+      console.error("[aegis] eval run failed:", err);
+      return { ok: false, error: "Evaluation run failed" };
     }
   });
 
@@ -416,9 +453,19 @@ export const getLatestEval = createServerFn({ method: "GET" })
   .handler(async (): Promise<{ report: EvalReport | null }> => {
     try {
       return { report: await lastEval() };
-    } catch {
+    } catch (err) {
+      console.error('[aegis] getLatestEval failed:', err);
       return { report: null };
     }
+  });
+
+// ── ai assistant ────────────────────────────────────────────────────────────
+
+export const askAiAssistant = createServerFn({ method: "POST" })
+  .validator((input: { prompt: string; targetType?: string; targetId?: string }) => input)
+  .handler(async ({ data }): Promise<AiAssistantResponse> => {
+    assertSameSiteRequest();
+    return askAssistant(data.prompt, { targetType: data.targetType, targetId: data.targetId });
   });
 
 // ── shared helpers ──────────────────────────────────────────────────────────

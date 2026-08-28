@@ -27,6 +27,12 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Lint
+        run: npm run lint
+
+      - name: Security audit
+        run: npm audit --audit-level=high
+
       - name: Corpus generator invariants
         run: node scripts/corpus-check.mjs
 
@@ -37,7 +43,7 @@ jobs:
         # are excluded by policy — platform chrome is owned upstream.
         run: |
           node --test scripts/aegis-v1.test.mjs scripts/openalex.test.mjs scripts/gt-guardrail.test.mjs
-          node --experimental-strip-types --test src/lib/app-data/app-data.test.ts src/lib/auth/gate-identity.test.ts src/aegis/forensics/forensics.test.ts src/aegis/agents/llm.test.ts
+          node --experimental-strip-types --test src/lib/app-data/app-data.test.ts src/lib/auth/gate-identity.test.ts src/aegis/forensics/forensics.test.ts src/aegis/agents/llm.test.ts src/aegis/agents/assistant.test.ts
 
       - name: Build
         run: npm run build

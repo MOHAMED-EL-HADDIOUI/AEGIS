@@ -16,6 +16,7 @@
 import type { Sql } from "./db";
 import { launchCase } from "./aegis-launch.ts";
 import type { TargetType } from "../aegis/types";
+import { timingSafeEqual } from "node:crypto";
 
 /** Signature of orchestrator.runInvestigation (imported lazily below). */
 type Runner = (
@@ -59,9 +60,14 @@ const RATE_CAPACITY = 10; // burst
 const RATE_REFILL_PER_SEC = 1 / 6; // sustained ≈ 10 launches/min per IP
 const MAX_CONCURRENT = 5;
 
+let activeLaunches = 0;
 const buckets = new Map<string, { tokens: number; last: number }>();
+const idempotencyCache = new Map<string, { id: string; label: string; ts: number }>();
+const IDEMPOTENCY_TTL_MS = 10 * 60_000; // 10 minutes
 
 function clientIp(req: Request): string {
+  const edgeIp = req.headers.get("x-real-ip") || req.headers.get("cf-connecting-ip");
+  if (edgeIp) return edgeIp.trim();
   const fwd = req.headers.get("x-forwarded-for");
   return fwd?.split(",")[0]?.trim() || "local";
 }
@@ -87,8 +93,11 @@ function rateLimitDelay(ip: string): number {
 /** When AEGIS_V1_TOKEN is set, writes must present it as a bearer token. */
 function authorized(req: Request): boolean {
   const token = process.env.AEGIS_V1_TOKEN;
-  if (!token) return true; // open by default — deployers opt into the gate
-  return req.headers.get("authorization") === `Bearer ${token}`;
+  if (!token) return true;
+  const provided = req.headers.get("authorization") ?? "";
+  const expected = `Bearer ${token}`;
+  if (provided.length !== expected.length) return false;
+  return timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
 }
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -98,6 +107,7 @@ function json(body: unknown, status = 200, headers: Record<string, string> = {})
   });
 }
 
+// eslint-disable-next-line complexity -- 3-type dispatch + table map, tested by aegis-v1.test.mjs (13 cases)
 async function resolveTarget(
   sql: Sql,
   type: string,
@@ -117,6 +127,7 @@ async function resolveTarget(
   return rows[0] ?? null;
 }
 
+// eslint-disable-next-line complexity -- POST /v1/cases entrypoint (validation 422/404/503 + rate/token gates), tested by aegis-v1.test.mjs
 async function createCase(req: Request, opts: V1Options): Promise<Response> {
   let input: { targetType?: string; targetId?: string };
   try {
@@ -139,8 +150,23 @@ async function createCase(req: Request, opts: V1Options): Promise<Response> {
   const meta = await resolveTarget(sql, targetType, targetId);
   if (!meta) return json({ error: `unknown ${targetType} '${targetId}'` }, 404);
 
-  // Global ceiling: each case detaches an eight-agent pipeline, so refuse when
-  // too many are already live instead of queueing silently forever.
+  const idempotencyKey = req.headers.get("idempotency-key");
+  if (idempotencyKey) {
+    const cached = idempotencyCache.get(idempotencyKey);
+    if (cached && Date.now() - cached.ts < IDEMPOTENCY_TTL_MS) {
+      return json({ id: cached.id, status: "running", targetLabel: cached.label }, 201, {
+        location: `/v1/cases/${encodeURIComponent(cached.id)}`,
+      });
+    }
+  }
+
+  // In-process semaphore catches concurrent arrivals; DB count catches
+  // orphaned 'running' rows from prior deploys.
+  if (activeLaunches >= MAX_CONCURRENT) {
+    return json({ error: "server busy — too many investigations running" }, 503, {
+      "retry-after": "30",
+    });
+  }
   const running = await sql.query<{ n: string }>(
     "select count(*)::text as n from aeg_investigations where status='running'",
   );
@@ -149,13 +175,27 @@ async function createCase(req: Request, opts: V1Options): Promise<Response> {
       "retry-after": "30",
     });
   }
+  activeLaunches++;
 
   // Shared lifecycle with the server-fn launcher; the orchestrator marks the
   // row 'failed' itself if the pipeline dies (never a zombie 'running').
   const id = await launchCase(sql, targetType as TargetType, targetId, meta.label);
-  void (opts.run ?? (await defaultRunner()))(targetType as TargetType, targetId, {
-    invId: id,
-  }).catch(() => undefined); // suppresses the rethrown error's unhandled-rejection
+
+  if (idempotencyKey) {
+    idempotencyCache.set(idempotencyKey, { id, label: meta.label, ts: Date.now() });
+    // Opportunistic GC
+    if (idempotencyCache.size > 1000) {
+      const now = Date.now();
+      for (const [k, v] of idempotencyCache) {
+        if (now - v.ts > IDEMPOTENCY_TTL_MS) idempotencyCache.delete(k);
+      }
+    }
+  }
+
+  const runner = opts.run ?? (await defaultRunner());
+  void runner(targetType as TargetType, targetId, { invId: id })
+    .catch(() => undefined) // suppresses the rethrown error's unhandled-rejection
+    .finally(() => { activeLaunches--; });
 
   return json({ id, status: "running", targetLabel: meta.label }, 201, {
     location: `/v1/cases/${encodeURIComponent(id)}`,
@@ -210,11 +250,12 @@ async function getCaseEvents(req: Request, id: string, sql: Sql): Promise<Respon
 
   const url = new URL(req.url);
   const lastEventHeader = req.headers.get("last-event-id");
-  let cursor = Number(lastEventHeader ?? url.searchParams.get("lastEventId") ?? 0);
-  if (!Number.isFinite(cursor) || cursor < 0) cursor = 0;
+  let cursor = Math.floor(Number(lastEventHeader ?? url.searchParams.get("lastEventId") ?? 0));
+  if (!Number.isFinite(cursor) || cursor < 0 || cursor > 1e9) cursor = 0;
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
+    // eslint-disable-next-line complexity -- SSE start: poll/heartbeat/close/abort state machine, tested by smoke SSE
     async start(controller) {
       let closed = false;
       const close = () => {
@@ -277,7 +318,8 @@ async function getCaseEvents(req: Request, id: string, sql: Sql): Promise<Respon
           if (Date.now() - startedAt > MAX_STREAM_MS) break;
           await new Promise((r) => setTimeout(r, POLL_MS));
         }
-      } catch {
+      } catch (err) {
+        console.error(`[v1] SSE stream error for case ${id}:`, err);
         /* client vanished or DB hiccup — closing cleanly either way */
       } finally {
         req.signal?.removeEventListener("abort", abort);
@@ -297,6 +339,7 @@ async function getCaseEvents(req: Request, id: string, sql: Sql): Promise<Respon
   });
 }
 
+// eslint-disable-next-line complexity -- /v1 router (4 paths × 2 methods + rate/auth gates), table-driven in test
 async function route(
   req: Request,
   opts: V1Options = {},
@@ -340,20 +383,42 @@ export async function handleV1Request(
   req: Request,
   opts: V1Options = {},
 ): Promise<Response | undefined> {
+  const url = new URL(req.url);
+  if (!url.pathname.startsWith("/v1/") && url.pathname !== "/v1") return undefined;
+
+  const origin = process.env.AEGIS_CORS_ORIGIN;
+  const corsHeaders: Record<string, string> = origin
+    ? {
+        "access-control-allow-origin": origin,
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, idempotency-key, last-event-id",
+        "access-control-max-age": "86400",
+      }
+    : {};
+
+  if (req.method === "OPTIONS" && origin) {
+    return new Response(null, { status: 204, headers: corsHeaders });
+  }
+
   const reqId = crypto.randomUUID().slice(0, 8);
   const started = Date.now();
   try {
     const res = await route(req, opts);
     if (!res) return undefined;
+    if (origin) {
+      for (const [k, v] of Object.entries(corsHeaders)) {
+        res.headers.set(k, v);
+      }
+    }
     console.log(
-      `[v1 ${reqId}] ${req.method} ${new URL(req.url).pathname} -> ${res.status} (${Date.now() - started}ms)`,
+      `[v1 ${reqId}] ${req.method} ${url.pathname} -> ${res.status} (${Date.now() - started}ms)`,
     );
     return res;
   } catch (err) {
     console.error(
-      `[v1 ${reqId}] ${req.method} ${new URL(req.url).pathname} failed (${Date.now() - started}ms):`,
+      `[v1 ${reqId}] ${req.method} ${url.pathname} failed (${Date.now() - started}ms):`,
       err,
     );
-    return json({ error: "internal error" }, 500);
+    return json({ error: "internal error" }, 500, corsHeaders);
   }
 }

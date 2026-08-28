@@ -16,8 +16,11 @@
  * client (preview-only, `*.grok-sandbox.com`) — rotate it by regenerating the
  * broker env var and this constant together.
  */
-export const PREVIEW_CLIENT_ID = "grok_preview";
+export const PREVIEW_CLIENT_ID =
+  (typeof process !== "undefined" ? process.env.GROK_PREVIEW_CLIENT_ID : undefined) ||
+  "grok_preview";
 export const PREVIEW_CLIENT_SECRET =
+  (typeof process !== "undefined" ? process.env.GROK_PREVIEW_CLIENT_SECRET : undefined) ||
   "8bcdb7fc5a33874ad933ca568918d5790388a0795e44c4d1dea691f801b17ec5";
 
 /** The shared auth broker issuer (OIDC discovery lives under it). */
